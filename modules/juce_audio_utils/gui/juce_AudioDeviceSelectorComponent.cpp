@@ -764,7 +764,7 @@ private:
         }
         else
         {
-            sampleRateDropDown->clear();
+            sampleRateDropDown->clear (dontSendNotification);
             sampleRateDropDown->onChange = nullptr;
         }
 
@@ -794,7 +794,7 @@ private:
         }
         else
         {
-            bufferSizeDropDown->clear();
+            bufferSizeDropDown->clear (dontSendNotification);
             bufferSizeDropDown->onChange = nullptr;
         }
 
