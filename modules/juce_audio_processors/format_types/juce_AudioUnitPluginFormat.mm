@@ -74,12 +74,18 @@ public:
 
     ~AudioUnitPluginWindowCocoa() override
     {
-        if (wrapper.getView() != nil)
+        // Detaching the view autoreleases it. Without a pool of its own it would be freed when the
+        // caller's pool drains, which can be after the host has disposed of the AU, if it does so
+        // in the same message. Some plug-ins' views then crash or are over-released
+        JUCE_AUTORELEASEPOOL
         {
-            wrapper.setVisible (false);
-            removeChildComponent (&wrapper);
-            wrapper.setView (nil);
-            plugin.editorBeingDeleted (this);
+            if (wrapper.getView() != nil)
+            {
+                wrapper.setVisible (false);
+                removeChildComponent (&wrapper);
+                wrapper.setView (nil);
+                plugin.editorBeingDeleted (this);
+            }
         }
     }
 
