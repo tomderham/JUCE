@@ -914,7 +914,7 @@ private:
                 if (std::exchange (wasSuspended, false) && processor.acceptsMidi())
                     releaseNotesFirst (*midiBuffer);
 
-                const auto bypass = node->isBypassed() && processor.getBypassParameter() == nullptr;
+                const auto bypass = node->isBypassedByGraph();
 
                 // Ringing out in silence: no audio or new notes in, and nothing out but releases, so
                 // its tails decay to nothing. Notes it's holding, e.g. with the sustain pedal, are
@@ -1016,7 +1016,7 @@ private:
                    AudioBuffer<float>& tempBuffer)
             : NodeOp (n, audioChannelsUsed, totalNumChans, midiBufferIndex),
               temporaryBuffer (tempBuffer),
-              bypassMix (n->isBypassed() && n->getProcessor()->getBypassParameter() == nullptr ? 1.0f : 0.0f)
+              bypassMix (n->isBypassedByGraph() ? 1.0f : 0.0f)
         {
             // Room to crossfade a block as large as the processor was prepared for
             const auto blockSize = this->processor.getBlockSize();
