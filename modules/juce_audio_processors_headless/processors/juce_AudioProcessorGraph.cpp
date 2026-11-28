@@ -863,6 +863,13 @@ private:
                 audioChannelsToUse.add (0);
 
             releases.ensureSize (1024);
+
+            // Silence for a muted node's input-only channels, which are its sources' buffers
+            // (see processMuted())
+            mutedChannels.resize (audioChannels.size(), nullptr);
+
+            if (const auto blockSize = processor.getBlockSize(); blockSize > 0)
+                silentInputs.setSize ((int) audioChannels.size(), blockSize);
         }
 
         void prepare (FloatType* const* renderBuffer, MidiBuffer* buffers) final
@@ -897,7 +904,7 @@ private:
                 // The node's MIDI buffer holds the events routed to it, which would otherwise pass
                 // through a suspended node unprocessed. Only note releases pass, so the nodes after
                 // it aren't left holding notes that started before it was suspended
-                buffer.clear();
+                clearOutputs (buffer);
 
                 if (usesMidi)
                 {
@@ -923,32 +930,60 @@ private:
 
                 if (outputMuted)
                 {
-                    buffer.clear();
-
                     if (usesMidi)
                         keepOnlyReleases (*midiBuffer);
 
                     if (! std::exchange (wasOutputMuted, true) && processor.acceptsMidi())
                         releaseNotesFirst (*midiBuffer);
-                }
-                else
-                {
-                    wasOutputMuted = false;
-                }
 
-                processWithBuffer (c.globalIO, bypass, buffer, *midiBuffer);
-
-                if (outputMuted)
-                {
-                    buffer.clear();
+                    processMuted (c, bypass, buffer);
 
                     if (usesMidi)
                         keepOnlyReleases (*midiBuffer);
+
+                    return;
                 }
+
+                wasOutputMuted = false;
+                processWithBuffer (c.globalIO, bypass, buffer, *midiBuffer);
             }
         }
 
         virtual void processWithBuffer (const GlobalIO&, bool bypass, AudioBuffer<FloatType>& audio, MidiBuffer& midi) = 0;
+
+        // Only the node's own outputs. Its other channels, those beyond its outputs, which it only
+        // reads, are its sources' buffers, which nodes after it may read too: e.g. a node with no
+        // outputs, connected beside others from the same source, would otherwise wipe what they get
+        void clearOutputs (AudioBuffer<FloatType>& buffer) const
+        {
+            const auto numOuts = jmin (buffer.getNumChannels(), processor.getTotalNumOutputChannels());
+
+            for (int ch = 0; ch < numOuts; ++ch)
+                buffer.clear (ch, 0, buffer.getNumSamples());
+        }
+
+        // Muted, ringing out: processed on silence, which is its own outputs cleared and, for the
+        // channels it only reads, a silent buffer of its own rather than its sources' buffers, then
+        // passing on nothing
+        void processMuted (const Context& c, bool bypass, AudioBuffer<FloatType>& buffer)
+        {
+            const auto numChannels = buffer.getNumChannels();
+            const auto numSamples = buffer.getNumSamples();
+            const auto numOuts = jmin (numChannels, processor.getTotalNumOutputChannels());
+
+            if (numSamples <= silentInputs.getNumSamples() && numChannels <= silentInputs.getNumChannels()
+                && numChannels <= (int) mutedChannels.size())
+            {
+                for (int ch = 0; ch < numChannels; ++ch)
+                    mutedChannels[(size_t) ch] = ch < numOuts ? buffer.getWritePointer (ch) : silentInputs.getWritePointer (ch);
+
+                AudioBuffer<FloatType> silent { mutedChannels.data(), numChannels, numSamples };
+                silent.clear();
+                processWithBuffer (c.globalIO, bypass, silent, *midiBuffer);
+            }
+
+            clearOutputs (buffer);
+        }
 
         // While suspended, the events a node would have passed on that come from outside the graph,
         // so their releases still pass (see MidiInOp)
@@ -1000,6 +1035,8 @@ private:
 
         Array<int> audioChannelsToUse;
         std::vector<FloatType*> audioChannels;
+        std::vector<FloatType*> mutedChannels;
+        AudioBuffer<FloatType> silentInputs;
         const int midiBufferToUse;
 
         const bool usesMidi;   // a node with no MIDI leaves its MIDI buffer alone
