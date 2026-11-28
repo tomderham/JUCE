@@ -136,9 +136,34 @@ void AudioTransportSource::stop()
     {
         playing = false;
 
-        int n = 500;
-        while (--n >= 0 && ! stopped)
+        // Waits for the next block to fade out the last, but not when there won't be one: unprepared,
+        // e.g. as the audio device has stopped, or when no blocks have been asked for in a while,
+        // e.g. as the source's processor isn't being run. Stopped here then, under the callback
+        // lock, so a block that does come next is silent rather than half faded
+        const auto prepared = [this] { const ScopedLock sl (callbackLock); return isPrepared; }();
+        const auto started = Time::getMillisecondCounter();
+        auto blocksBefore = blocksRendered.load();
+        auto lastBlockSeen = started;
+
+        while (! stopped)
+        {
+            const auto now = Time::getMillisecondCounter();
+
+            if (const auto blocks = blocksRendered.load(); blocks != blocksBefore)
+            {
+                blocksBefore = blocks;
+                lastBlockSeen = now;
+            }
+
+            if (! prepared || now - started >= 1000 || now - lastBlockSeen >= 250)
+            {
+                const ScopedLock sl (callbackLock);
+                stopped = true;
+                break;
+            }
+
             Thread::sleep (2);
+        }
 
         sendChangeMessage();
     }
@@ -262,6 +287,7 @@ void AudioTransportSource::releaseResources()
 void AudioTransportSource::getNextAudioBlock (const AudioSourceChannelInfo& info)
 {
     const ScopedLock sl (callbackLock);
+    blocksRendered.fetch_add (1, std::memory_order_relaxed);
 
     if (masterSource != nullptr && ! stopped)
     {
