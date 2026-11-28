@@ -1356,9 +1356,17 @@ private:
 
             if (bufIndex < 0)
             {
-                // if not found, this is probably a feedback loop
-                bufIndex = readOnlyEmptyBufferIndex;
-                jassert (bufIndex >= 0);
+                // Not found: a feedback loop, or a source channel that no longer exists, e.g. the
+                // audio input node's once the device has fewer inputs. The read-only empty buffer
+                // will do only if the node won't write to it: one processing in place writes its
+                // output there, which every node given it then reads, its own next block included.
+                // Otherwise a cleared buffer of its own, as for an unconnected input
+                if (inputChan >= numOuts)
+                    return readOnlyEmptyBufferIndex;
+
+                bufIndex = getFreeBuffer (audioBuffers);
+                sequence.addClearChannelOp (bufIndex);
+                return bufIndex;
             }
 
             const auto nodeDelay = getNodeDelay (src.nodeID);
@@ -1513,8 +1521,12 @@ private:
             }
             else
             {
-                // probably a feedback loop, so just use an empty one
+                // probably a feedback loop, so just use an empty one, cleared, as a free buffer
+                // can hold another node's events
                 midiBufferToUse = getFreeBuffer (midiBuffers); // need to pick a buffer even if the processor doesn't use midi
+
+                if (processor.acceptsMidi() || processor.producesMidi())
+                    sequence.addClearMidiBufferOp (midiBufferToUse);
             }
 
             return midiBufferToUse;
