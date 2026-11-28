@@ -1094,7 +1094,7 @@ private:
             }
             else
             {
-                processImpl (bypass, this->processor, buffer, midi);
+                processImpl (bypass, this->node->usesHostBypass(), this->processor, buffer, midi);
             }
         }
 
@@ -1102,22 +1102,28 @@ private:
         {
             if (this->processor.isUsingDoublePrecision())
             {
-                processImpl (bypass, this->processor, buffer, midi);
+                processImpl (bypass, this->node->usesHostBypass(), this->processor, buffer, midi);
             }
             else
             {
                 // This branch will be taken if the graph is configured for double-precision but
                 // this node only supports single-precision.
                 temporaryBuffer.makeCopyOf (buffer, true);
-                processImpl (bypass, this->processor, temporaryBuffer, midi);
+                processImpl (bypass, this->node->usesHostBypass(), this->processor, temporaryBuffer, midi);
                 buffer.makeCopyOf (temporaryBuffer, true);
             }
         }
 
+        // Bypassed by the graph for a node set to use its bypass (see Node::setUsesHostBypass()):
+        // AudioProcessor's own processBlockBypassed(), which passes the input through, not the
+        // processor's. A hosted plug-in's can hand bypassing back to the plug-in, e.g. an AU's
+        // sets its bypass property and renders it, which a plug-in that ignores that keeps processing
         template <typename Value>
-        static void processImpl (bool bypass, AudioProcessor& p, AudioBuffer<Value>& audio, MidiBuffer& midi)
+        static void processImpl (bool bypass, bool passThrough, AudioProcessor& p, AudioBuffer<Value>& audio, MidiBuffer& midi)
         {
-            if (bypass)
+            if (bypass && passThrough)
+                p.AudioProcessor::processBlockBypassed (audio, midi);
+            else if (bypass)
                 p.processBlockBypassed (audio, midi);
             else
                 p.processBlock (audio, midi);
