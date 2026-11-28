@@ -133,7 +133,7 @@ public:
         /** Returns if the node is bypassed or not. */
         bool isBypassed() const noexcept
         {
-            if (processor != nullptr)
+            if (processor != nullptr && ! hostBypass)
             {
                 if (auto* bypassParam = processor->getBypassParameter())
                     return ! approximatelyEqual (bypassParam->getValue(), 0.0f);
@@ -145,13 +145,25 @@ public:
         /** Tell this node to bypass processing. */
         void setBypassed (bool shouldBeBypassed) noexcept
         {
-            if (processor != nullptr)
+            if (processor != nullptr && ! hostBypass)
             {
                 if (auto* bypassParam = processor->getBypassParameter())
                     bypassParam->setValueNotifyingHost (shouldBeBypassed ? 1.0f : 0.0f);
             }
 
             bypassed = shouldBeBypassed;
+        }
+
+        /** Bypasses the node in the graph, as for a processor without a bypass parameter, even if
+            it has one: for a processor whose bypass parameter doesn't bypass it. Its bypass
+            parameter is then left as it is. Call setBypassed() again after changing this. */
+        void setUsesHostBypass (bool shouldUseHostBypass) noexcept  { hostBypass = shouldUseHostBypass; }
+        bool usesHostBypass() const noexcept                        { return hostBypass; }
+
+        /** Whether the graph does the bypassing, rather than the processor's bypass parameter */
+        bool isBypassedByGraph() const noexcept
+        {
+            return bypassed && (hostBypass || processor == nullptr || processor->getBypassParameter() == nullptr);
         }
 
         //==============================================================================
@@ -187,7 +199,7 @@ public:
     private:
         //==============================================================================
         std::unique_ptr<AudioProcessor> processor;
-        std::atomic<bool> bypassed { false }, outputMuted { false };
+        std::atomic<bool> bypassed { false }, outputMuted { false }, hostBypass { false };
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Node)
     };
