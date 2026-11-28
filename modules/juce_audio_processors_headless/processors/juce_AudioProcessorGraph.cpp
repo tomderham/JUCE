@@ -1078,7 +1078,7 @@ private:
             // between the processed audio and the input passed through as processBlockBypassed()
             // passes it, rather than stepping from one to the other, which clicks. If the block is
             // too large to fade, it switches straight away
-            if (bypassMix == target || bypassFadeStep <= 0.0f
+            if (exactlyEqual (bypassMix, target) || bypassFadeStep <= 0.0f
                 || numSamples > dryBuffer.getNumSamples() || numChannels > dryBuffer.getNumChannels())
             {
                 bypassMix = target;
@@ -1086,9 +1086,11 @@ private:
                 return;
             }
 
+            // Only its outputs: channels beyond them it only reads, and may be shared with other nodes
             const auto numInputs = jmin (numChannels, this->processor.getTotalNumInputChannels());
+            const auto numOutputs = jmin (numChannels, this->processor.getTotalNumOutputChannels());
 
-            for (int ch = 0; ch < numChannels; ++ch)
+            for (int ch = 0; ch < numOutputs; ++ch)
             {
                 if (ch < numInputs)
                     dryBuffer.copyFrom (ch, 0, audio, ch, 0, numSamples);
@@ -1105,7 +1107,7 @@ private:
                 mix = mix < target ? jmin (target, mix + bypassFadeStep)
                                    : jmax (target, mix - bypassFadeStep);
 
-                for (int ch = 0; ch < numChannels; ++ch)
+                for (int ch = 0; ch < numOutputs; ++ch)
                 {
                     auto* out = audio.getWritePointer (ch);
                     const auto dry = dryBuffer.getReadPointer (ch)[i];
