@@ -183,6 +183,7 @@ private:
     double sampleRate = 44100.0, sourceSampleRate = 0;
     int blockSize = 128, readAheadBufferSize = 0;
     bool isPrepared = false;
+    std::atomic<uint32> blocksRendered { 0 }; // Counted, so stop() knows whether blocks are coming
 
     void releaseMasterResources();
 
