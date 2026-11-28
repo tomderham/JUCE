@@ -121,6 +121,11 @@ private:
     TimeSliceThread& backgroundThread;
     int numberOfSamplesToBuffer, numberOfChannels;
     AudioBuffer<float> buffer;
+
+    // The most read from the source at a time, and where it's read to before being copied into
+    // buffer under callbackLock, so the audio thread never waits for a read
+    static constexpr int maxChunkSize = 2048;
+    AudioBuffer<float> readBuffer;
     CriticalSection callbackLock, bufferRangeLock;
     WaitableEvent bufferReadyEvent;
     int64 bufferValidStart = 0, bufferValidEnd = 0;
