@@ -76,6 +76,7 @@ void BufferingAudioSource::prepareToPlay (int samplesPerBlockExpected, double ne
 
         buffer.setSize (numberOfChannels, bufferSizeNeeded);
         buffer.clear();
+        readBuffer.setSize (numberOfChannels, maxChunkSize);
 
         const ScopedLock sl (bufferRangeLock);
 
@@ -102,6 +103,7 @@ void BufferingAudioSource::releaseResources()
     backgroundThread.removeTimeSliceClient (this);
 
     buffer.setSize (numberOfChannels, 0);
+    readBuffer.setSize (numberOfChannels, 0);
 
     // MSVC2017 seems to need this if statement to not generate a warning during linking.
     // As source is set in the constructor, there is no way that source could
@@ -259,8 +261,6 @@ bool BufferingAudioSource::readNextBufferChunk()
         sectionToReadStart = 0;
         sectionToReadEnd = 0;
 
-        constexpr int maxChunkSize = 2048;
-
         if (newBVS < bufferValidStart || newBVS >= bufferValidEnd)
         {
             newBVE = jmin (newBVE, newBVS + maxChunkSize);
@@ -327,10 +327,25 @@ void BufferingAudioSource::readBufferSection (int64 start, int length, int buffe
     if (source->getNextReadPosition() != start)
         source->setNextReadPosition (start);
 
-    AudioSourceChannelInfo info (&buffer, bufferOffset, length);
+    // Read, which may be from disk and decoding, into a buffer of its own without the lock, which
+    // the audio thread takes to copy from the buffer: then only the copy into it is under the lock
+    for (int done = 0; done < length;)
+    {
+        const auto count = jmin (length - done, readBuffer.getNumSamples());
 
-    const ScopedLock sl (callbackLock);
-    source->getNextAudioBlock (info);
+        if (count <= 0)
+            return;
+
+        AudioSourceChannelInfo info (&readBuffer, 0, count);
+        source->getNextAudioBlock (info);
+
+        const ScopedLock sl (callbackLock);
+
+        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+            buffer.copyFrom (ch, bufferOffset + done, readBuffer, ch, 0, count);
+
+        done += count;
+    }
 }
 
 int BufferingAudioSource::useTimeSlice()
