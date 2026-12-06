@@ -447,6 +447,12 @@ public:
         FlacNamespace::FLAC__stream_encoder_delete (encoder);
     }
 
+    // For a writer that couldn't start: its stream, which createWriterFor() leaves with the caller
+    std::unique_ptr<OutputStream> releaseStream() noexcept
+    {
+        return std::unique_ptr<OutputStream> (std::exchange (output, nullptr));
+    }
+
     //==============================================================================
     bool write (const int** samplesToWrite, int numSamples) override
     {
@@ -613,7 +619,10 @@ std::unique_ptr<AudioFormatWriter> FlacAudioFormat::createWriterFor (std::unique
                                                 options.getQualityOptionIndex());
 
     if (! writer->ok)
+    {
+        streamToWriteTo = writer->releaseStream();
         return nullptr;
+    }
 
     return writer;
 }
