@@ -1149,7 +1149,26 @@ private:
                 // this node only supports single-precision.
                 temporaryBuffer.makeCopyOf (buffer, true);
                 processImpl (bypass, this->node->usesHostBypass(), this->processor, temporaryBuffer, midi);
-                buffer.makeCopyOf (temporaryBuffer, true);
+
+                // Back into its outputs only: channels beyond them it only reads, and may be another
+                // node's, which a copy rounded to single precision would change
+                const auto numSamples = buffer.getNumSamples();
+                const auto numOutputs = jmin (buffer.getNumChannels(),
+                                              temporaryBuffer.getNumChannels(),
+                                              this->processor.getTotalNumOutputChannels());
+
+                for (int ch = 0; ch < numOutputs; ++ch)
+                {
+                    if (temporaryBuffer.hasBeenCleared())
+                    {
+                        buffer.clear (ch, 0, numSamples);
+                    }
+                    else
+                    {
+                        const auto* source = temporaryBuffer.getReadPointer (ch);
+                        std::copy (source, source + numSamples, buffer.getWritePointer (ch));
+                    }
+                }
             }
         }
 
