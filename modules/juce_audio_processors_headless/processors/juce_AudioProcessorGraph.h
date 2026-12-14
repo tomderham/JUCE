@@ -213,8 +213,10 @@ public:
         */
         void setBusyLoadHint (float busyLoad) noexcept
         {
-            if (busyLoad > loadBusy.load (std::memory_order_relaxed))
-                loadBusy.store (busyLoad, std::memory_order_relaxed);
+            // Compared and exchanged, as the rendering thread updates it too
+            auto current = loadBusy.load (std::memory_order_relaxed);
+
+            while (busyLoad > current && ! loadBusy.compare_exchange_weak (current, busyLoad, std::memory_order_relaxed)) {}
         }
 
         /** Keeps the node on the thread rendering the graph, when the graph renders in parallel
@@ -245,8 +247,13 @@ public:
             loadAverage.store (average + averageFactor * (load - average), std::memory_order_relaxed);
             loadPeak.store (jmax (load, loadPeak.load (std::memory_order_relaxed) * peakDecay), std::memory_order_relaxed);
 
+            // Compared and exchanged, so a hint given meanwhile (setBusyLoadHint()) isn't lost
             if (processedInEarnest)
-                loadBusy.store (jmax (load, loadBusy.load (std::memory_order_relaxed) * busyDecay), std::memory_order_relaxed);
+            {
+                auto current = loadBusy.load (std::memory_order_relaxed);
+
+                while (! loadBusy.compare_exchange_weak (current, jmax (load, current * busyDecay), std::memory_order_relaxed)) {}
+            }
         }
 
         /** @internal

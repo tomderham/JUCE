@@ -245,6 +245,14 @@ public:
         }
 
         detailsVersion.fetch_add (1, std::memory_order_release);
+
+        // The sleeping workers take them up now, rather than on the first block that needs them,
+        // where joining the workgroup and setting their scheduling would be in the way
+        while (claimSleeper())
+        {
+            lastSignalTicks.store (Time::getHighResolutionTicks(), std::memory_order_relaxed);
+            wakeUp.signal();
+        }
     }
 
     bool run (const TaskGraph& graph, int maxHelpers) noexcept
@@ -263,19 +271,24 @@ public:
         remaining.store ((uint32) graph.numTasks, std::memory_order_relaxed);
         currentGraph = &graph;
         helpersAllowed = jlimit (0, (int) workers.size(), maxHelpers);
-        wakesThisBlock.store (0, std::memory_order_relaxed);
 
         pinnedQueue.reset (block);
         readyQueue.reset (block);   // publishes the block to the workers, with the above
         currentBlock.store (block, std::memory_order_release);
 
+        int numPinnedRoots = 0, numOtherRoots = 0;
+
         for (int i = 0; i < graph.numRoots; ++i)
         {
             const auto root = (int) graph.roots[i];
-            (graph.pinned[root] != 0 ? pinnedQueue : readyQueue).push (root);
+            const auto pinnedRoot = graph.pinned[root] != 0;
+            (pinnedRoot ? pinnedQueue : readyQueue).push (root);
+            ++(pinnedRoot ? numPinnedRoots : numOtherRoots);
         }
 
-        wakeHelpers (helpersAllowed);
+        // A helper for each root this thread won't take itself: it takes a pinned one first, if
+        // there is one. The tasks the roots free wake more as they're freed
+        wakeHelpers (numPinnedRoots > 0 ? numOtherRoots : numOtherRoots - 1);
 
         // The rendering thread takes its share too, and is the only one to run pinned tasks
         for (;;)
@@ -385,14 +398,12 @@ private:
                 // would otherwise wait for the next wake
                 const auto latest = owner.currentBlock.load (std::memory_order_seq_cst);
 
-                if (owner.readyQueue.hasWork (latest) || threadShouldExit())
-                {
-                    owner.sleepers.fetch_sub (1, std::memory_order_seq_cst);
+                // Counted out again by whoever wakes a sleeper, so each sleeper is signalled once at
+                // most. If one has already been claimed, its signal is on its way: this takes it
+                if ((owner.readyQueue.hasWork (latest) || threadShouldExit()) && owner.claimSleeper())
                     continue;
-                }
 
                 owner.wakeUp.wait();
-                owner.sleepers.fetch_sub (1, std::memory_order_seq_cst);
                 owner.noteWake();
             }
 
@@ -409,16 +420,22 @@ private:
             if (version == seenDetailsVersion)
                 return;
 
-            seenDetailsVersion = version;
-
             AudioWorkgroup workgroup;
             double workerBlockMs = 10.0;
 
             {
-                const SpinLock::ScopedLockType lock { owner.detailsLock };
+                // A real-time thread doesn't wait on the message thread: if it holds the lock, the
+                // details are taken up next time round
+                const SpinLock::ScopedTryLockType lock { owner.detailsLock };
+
+                if (! lock.isLocked())
+                    return;
+
                 workgroup = owner.deviceWorkgroup;
                 workerBlockMs = owner.blockMs;
             }
+
+            seenDetailsVersion = version;
 
             AudioGraphWorkersDetail::setRealtimeScheduling (workerBlockMs);
 
@@ -455,8 +472,7 @@ private:
             if (! onRenderingThread)
                 stats.tasksOnWorkers.fetch_add (1, std::memory_order_relaxed);
 
-            int next = -1;
-            bool pushed = false;
+            int next = -1, numPushed = 0;
 
             for (auto i = graph.successorStarts[task]; i < graph.successorStarts[task + 1]; ++i)
             {
@@ -486,18 +502,17 @@ private:
                 else if (graph.pinned[next] == 0 && graph.priority[successor] > graph.priority[next])
                 {
                     readyQueue.push (next);
-                    pushed = true;
+                    ++numPushed;
                     next = successor;
                 }
                 else
                 {
                     readyQueue.push (successor);
-                    pushed = true;
+                    ++numPushed;
                 }
             }
 
-            if (pushed)
-                wakeHelpers (1);
+            wakeHelpers (numPushed);
 
             // The last this thread touches of the task. The task it goes on to keeps the count
             // above zero, so the block can't end, and the graph go away, while it runs
@@ -506,23 +521,41 @@ private:
         }
     }
 
+    // Wakes up to this many sleeping workers, while fewer than the block allows are awake. Not
+    // a budget for the block: a worker that went back to sleep while the graph was one chain can
+    // be woken again when it branches
     void wakeHelpers (int wanted) noexcept
     {
+        if (wanted <= 0)
+            return;
+
         // Pairs with the worker's fence after it counts itself as sleeping: either it sees the
         // work just published, or this sees it sleeping
         std::atomic_thread_fence (std::memory_order_seq_cst);
 
         for (int i = 0; i < wanted; ++i)
         {
-            if (sleepers.load (std::memory_order_seq_cst) <= 0)
-                return;
+            const auto awake = (int) workers.size() - sleepers.load (std::memory_order_seq_cst);
 
-            if (wakesThisBlock.fetch_add (1, std::memory_order_relaxed) >= helpersAllowed)
+            if (awake >= helpersAllowed || ! claimSleeper())
                 return;
 
             lastSignalTicks.store (Time::getHighResolutionTicks(), std::memory_order_relaxed);
             wakeUp.signal();
         }
+    }
+
+    // Counts one sleeping worker out, for whoever then signals it (or, if it's the worker itself
+    // backing out, for no signal). False if none is left to claim
+    bool claimSleeper() noexcept
+    {
+        auto count = sleepers.load (std::memory_order_seq_cst);
+
+        while (count > 0)
+            if (sleepers.compare_exchange_weak (count, count - 1, std::memory_order_seq_cst))
+                return true;
+
+        return false;
     }
 
     void noteWake() noexcept
@@ -548,7 +581,7 @@ private:
     AudioGraphWorkersDetail::ReadyQueue readyQueue, pinnedQueue;
     std::unique_ptr<std::atomic<uint32>[]> pending;
     std::atomic<uint32> remaining { 0 }, currentBlock { 0 };
-    std::atomic<int> sleepers { 0 }, wakesThisBlock { 0 };
+    std::atomic<int> sleepers { 0 };   // asleep, or about to be, and not yet claimed to wake
     std::atomic<int64> lastSignalTicks { 0 };
     const TaskGraph* currentGraph = nullptr;   // set before each block is published
     int helpersAllowed = 0;

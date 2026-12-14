@@ -1377,7 +1377,11 @@ private:
                 g.midiOut.addEvents (midi, 0, audio.getNumSamples(), 0);
         }
 
-        void getGlobalAccess (GraphOpAccess& a) const override   { a.writes.push_back (GraphOpAccess::midiOut); }
+        void getGlobalAccess (GraphOpAccess& a) const override
+        {
+            a.reads.push_back (GraphOpAccess::midiOut);
+            a.writes.push_back (GraphOpAccess::midiOut);
+        }
     };
 
     struct AudioInOp final : public NodeOp
@@ -1557,14 +1561,20 @@ public:
                         groupSuccs[(size_t) g].insert (h);
             }
 
+            // Every such group in one pass. A group's successors only change as groups merge,
+            // which find() follows, and a group joining its only successor can't make a cycle
             for (int g = 0; g < numOps; ++g)
             {
                 if (find (g) != g || hasPlugin[(size_t) g] || groupSuccs[(size_t) g].size() != 1)
                     continue;
 
-                unite (g, *groupSuccs[(size_t) g].begin());
+                const auto target = find (*groupSuccs[(size_t) g].begin());
+
+                if (target == g)
+                    continue;
+
+                unite (g, target);
                 changed = true;
-                break;
             }
         }
 
@@ -1733,6 +1743,7 @@ public:
         const auto numTasks = p.taskGraph.numTasks;
 
         float expectedTotal = 0.0f, measuredTotal = 0.0f, averageTotal = 0.0f;
+        float pinnedExpected = 0.0f, pinnedAverage = 0.0f;   // all on the rendering thread, one after another
 
         for (int t = 0; t < numTasks; ++t)
         {
@@ -1760,6 +1771,12 @@ public:
             p.pinned[(size_t) t] = pinned;
             expectedTotal += expected;
             averageTotal += average;
+
+            if (pinned != 0)
+            {
+                pinnedExpected += expected;
+                pinnedAverage += average;
+            }
         }
 
         // Each task's priority: its load and the longest chain after it, so the longest chain
@@ -1781,6 +1798,11 @@ public:
             criticalPath = jmax (criticalPath, p.priority[(size_t) t]);
             measuredCriticalPath = jmax (measuredCriticalPath, p.measuredAfter[(size_t) t]);
         }
+
+        // The pinned tasks take turns on the rendering thread, so together they're a chain too:
+        // with every branch's plug-ins excluded, rendering in parallel wouldn't help
+        criticalPath = jmax (criticalPath, pinnedExpected);
+        measuredCriticalPath = jmax (measuredCriticalPath, pinnedAverage);
 
         // The roots, most urgent first
         for (size_t i = 1; i < p.rootOrder.size(); ++i)
@@ -1869,6 +1891,11 @@ public:
         const auto helpers = jmax (1, parallelPlan->width - 1);
         const auto rendered = request->workers->run (parallelPlan->taskGraph, helpers);
         currentContext = nullptr;
+
+        // Too many tasks for the workers: rendered on this thread after all
+        if (! rendered && request->state != nullptr)
+            request->state->renderingInParallel.store (false, std::memory_order_relaxed);
+
         return rendered;
     }
 
