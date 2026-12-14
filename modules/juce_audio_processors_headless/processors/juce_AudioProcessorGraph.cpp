@@ -508,6 +508,38 @@ private:
 };
 
 //==============================================================================
+/*  What the audio thread last decided about rendering in parallel, for getParallelInfo() */
+struct GraphParallelState
+{
+    std::atomic<bool> renderingInParallel { false };
+    std::atomic<float> expectedLoad { 0.0f }, criticalPath { 0.0f };
+    std::atomic<float> measuredLoad { 0.0f }, measuredCriticalPath { 0.0f };
+};
+
+/*  How the graph wants this block rendered, from the audio thread's view of its settings */
+struct GraphParallelRequest
+{
+    AudioGraphWorkers* workers = nullptr;
+    AudioProcessorGraph::ParallelMode mode = AudioProcessorGraph::ParallelMode::off;
+    double sampleRate = 0.0;
+    GraphParallelState* state = nullptr;
+};
+
+//==============================================================================
+/*  What a render op reads and writes: the graph's audio and MIDI buffers, by index, and the
+    graph's outputs. The graph's inputs are only read while it renders, so they aren't listed.
+*/
+struct GraphOpAccess
+{
+    static int64 audio (int index) noexcept  { return (int64) index; }
+    static int64 midi (int index) noexcept   { return ((int64) 1 << 32) | (int64) index; }
+    static constexpr int64 audioOut = (int64) 2 << 32;
+    static constexpr int64 midiOut  = (int64) 3 << 32;
+
+    std::vector<int64> reads, writes;
+};
+
+//==============================================================================
 template <typename FloatType>
 struct GraphRenderSequence
 {
@@ -526,9 +558,11 @@ struct GraphRenderSequence
         GlobalIO globalIO;
         AudioPlayHead* audioPlayHead;
         int numSamples;
+        double sampleRate;   // the graph's, as it was prepared
     };
 
-    void perform (AudioBuffer<FloatType>& buffer, MidiBuffer& midiMessages, AudioPlayHead* audioPlayHead)
+    void perform (AudioBuffer<FloatType>& buffer, MidiBuffer& midiMessages, AudioPlayHead* audioPlayHead,
+                  const GraphParallelRequest* parallel = nullptr)
     {
         auto numSamples = buffer.getNumSamples();
         auto maxSamples = renderingBuffer.getNumSamples();
@@ -547,7 +581,7 @@ struct GraphRenderSequence
 
                 // Splitting up the buffer like this will cause the play head and host time to be
                 // invalid for all but the first chunk...
-                perform (audioChunk, midiChunk, audioPlayHead);
+                perform (audioChunk, midiChunk, audioPlayHead, parallel);
 
                 chunkStartSample += maxSamples;
             }
@@ -565,10 +599,12 @@ struct GraphRenderSequence
                                       midiMessages,
                                       currentMidiOutputBuffer },
                                     audioPlayHead,
-                                    numSamples };
+                                    numSamples,
+                                    preparedSampleRate };
 
-            for (const auto& op : renderOps)
-                op->process (context);
+            if (! renderInParallel (context, parallel))
+                for (const auto& op : renderOps)
+                    op->process (context);
         }
 
         for (int i = 0; i < buffer.getNumChannels(); ++i)
@@ -596,6 +632,11 @@ struct GraphRenderSequence
                 FloatVectorOperations::clear (channelBuffer, c.numSamples);
             }
 
+            void getAccess (GraphOpAccess& a) const override
+            {
+                a.writes.push_back (GraphOpAccess::audio (index));
+            }
+
             FloatType* channelBuffer = nullptr;
             int index = 0;
         };
@@ -618,6 +659,12 @@ struct GraphRenderSequence
             void process (const Context& c) override
             {
                 FloatVectorOperations::copy (toBuffer, fromBuffer, c.numSamples);
+            }
+
+            void getAccess (GraphOpAccess& a) const override
+            {
+                a.reads.push_back (GraphOpAccess::audio (from));
+                a.writes.push_back (GraphOpAccess::audio (to));
             }
 
             FloatType* fromBuffer = nullptr;
@@ -643,6 +690,13 @@ struct GraphRenderSequence
             void process (const Context& c) override
             {
                 FloatVectorOperations::add (toBuffer, fromBuffer, c.numSamples);
+            }
+
+            void getAccess (GraphOpAccess& a) const override
+            {
+                a.reads.push_back (GraphOpAccess::audio (from));
+                a.reads.push_back (GraphOpAccess::audio (to));
+                a.writes.push_back (GraphOpAccess::audio (to));
             }
 
             FloatType* fromBuffer = nullptr;
@@ -671,6 +725,11 @@ struct GraphRenderSequence
                 channelBuffer->clear();
             }
 
+            void getAccess (GraphOpAccess& a) const override
+            {
+                a.writes.push_back (GraphOpAccess::midi (index));
+            }
+
             MidiBuffer* channelBuffer = nullptr;
             int index = 0;
         };
@@ -693,6 +752,12 @@ struct GraphRenderSequence
             void process (const Context&) override
             {
                 *toBuffer = *fromBuffer;
+            }
+
+            void getAccess (GraphOpAccess& a) const override
+            {
+                a.reads.push_back (GraphOpAccess::midi (from));
+                a.writes.push_back (GraphOpAccess::midi (to));
             }
 
             MidiBuffer* fromBuffer = nullptr;
@@ -718,6 +783,13 @@ struct GraphRenderSequence
             void process (const Context& c) override
             {
                 toBuffer->addEvents (*fromBuffer, 0, c.numSamples, 0);
+            }
+
+            void getAccess (GraphOpAccess& a) const override
+            {
+                a.reads.push_back (GraphOpAccess::midi (from));
+                a.reads.push_back (GraphOpAccess::midi (to));
+                a.writes.push_back (GraphOpAccess::midi (to));
             }
 
             MidiBuffer* fromBuffer = nullptr;
@@ -758,6 +830,12 @@ struct GraphRenderSequence
                 }
             }
 
+            void getAccess (GraphOpAccess& a) const override
+            {
+                a.reads.push_back (GraphOpAccess::audio (channel));
+                a.writes.push_back (GraphOpAccess::audio (channel));
+            }
+
             std::vector<FloatType> buffer;
             FloatType* channelBuffer = nullptr;
             const int channel;
@@ -795,21 +873,20 @@ struct GraphRenderSequence
             return std::make_unique<ProcessOp> (node,
                                                 audioChannelsUsed,
                                                 totalNumChans,
-                                                midiBuffer,
-                                                *precisionConversionBuffer);
+                                                midiBuffer);
         }();
 
         renderOps.push_back (std::move (op));
     }
 
-    void prepareBuffers (int blockSize)
+    void prepareBuffers (int blockSize, double sampleRate)
     {
+        preparedSampleRate = sampleRate;
+
         renderingBuffer.setSize (numBuffersNeeded + 1, blockSize);
         renderingBuffer.clear();
         currentAudioOutputBuffer.setSize (numBuffersNeeded + 1, blockSize);
         currentAudioOutputBuffer.clear();
-
-        precisionConversionBuffer->setSize (numBuffersNeeded, blockSize);
 
         currentMidiOutputBuffer.clear();
 
@@ -827,7 +904,9 @@ struct GraphRenderSequence
             op->prepare (renderingBuffer.getArrayOfWritePointers(), midiBuffers.data());
     }
 
+
     int numBuffersNeeded = 0, numMidiBuffersNeeded = 0;
+    double preparedSampleRate = 0.0;
 
     AudioBuffer<FloatType> renderingBuffer, currentAudioOutputBuffer;
 
@@ -838,11 +917,20 @@ struct GraphRenderSequence
 
 private:
     //==============================================================================
+    struct NodeOp;
+
     struct RenderOp
     {
         virtual ~RenderOp() = default;
         virtual void prepare (FloatType* const*, MidiBuffer*) = 0;
         virtual void process (const Context&) = 0;
+
+        // What it reads and writes, from which the ops that must run before it are found when
+        // rendering in parallel (see GraphParallelPlan)
+        virtual void getAccess (GraphOpAccess&) const = 0;
+
+        // The node it processes, if it processes one
+        virtual NodeOp* asNodeOp() noexcept   { return nullptr; }
     };
 
     struct NodeOp : public RenderOp
@@ -884,7 +972,65 @@ private:
             midiBuffer->ensureSize (1024);
         }
 
+        // Timed, for the node's load (see Node::getProcessingLoad()) and for deciding whether to
+        // render in parallel
         void process (const Context& c) final
+        {
+            const auto start = Time::getHighResolutionTicks();
+            const auto active = processNode (c);
+            lastActive = active;
+            const auto seconds = Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - start);
+
+            // The graph's sample rate, not the processor's, which the message thread sets again
+            // on the graph's I/O nodes as it rebuilds
+            if (c.sampleRate <= 0.0 || c.numSamples <= 0)
+                return;
+
+            const auto blockSeconds = c.numSamples / c.sampleRate;
+            lastLoad = (float) (seconds / blockSeconds);
+            node->updateProcessingLoad (lastLoad, blockSeconds, active);
+        }
+
+        void getAccess (GraphOpAccess& a) const override
+        {
+            const auto numOuts = processor.getTotalNumOutputChannels();
+
+            for (size_t i = 0; i < audioChannels.size(); ++i)
+            {
+                const auto index = audioChannelsToUse[(int) i];
+
+                // Buffer 0 is the shared silence, which no node writes
+                if (index == 0)
+                    continue;
+
+                a.reads.push_back (GraphOpAccess::audio (index));
+
+                if ((int) i < numOuts)
+                    a.writes.push_back (GraphOpAccess::audio (index));
+            }
+
+            a.reads.push_back (GraphOpAccess::midi (midiBufferToUse));
+            a.writes.push_back (GraphOpAccess::midi (midiBufferToUse));
+            getGlobalAccess (a);
+        }
+
+        // The graph's outputs, for the ops that write to them
+        virtual void getGlobalAccess (GraphOpAccess&) const {}
+
+        // Whether it's one of the plug-ins, rather than one of the graph's I/O nodes
+        virtual bool isPluginOp() const noexcept   { return false; }
+
+        NodeOp* asNodeOp() noexcept override   { return this; }
+
+        const Node& getNode() const noexcept   { return *node; }
+
+        // Its load in its last block, as a fraction of the block's duration, and whether it
+        // processed in earnest then. Each block's tasks finish before the next block's plan is made
+        float lastLoad = 0.0f;
+        bool lastActive = true;
+
+        // Whether it processed in earnest: not suspended, bypassed or muted
+        bool processNode (const Context& c)
         {
             processor.setPlayHead (c.audioPlayHead);
 
@@ -914,8 +1060,9 @@ private:
 
                 wasSuspended = true;
                 wasOutputMuted = false;
+                return false;
             }
-            else
+
             {
                 // Notes it was playing when suspended never got their releases
                 if (std::exchange (wasSuspended, false) && processor.acceptsMidi())
@@ -941,11 +1088,12 @@ private:
                     if (usesMidi)
                         keepOnlyReleases (*midiBuffer);
 
-                    return;
+                    return false;
                 }
 
                 wasOutputMuted = false;
                 processWithBuffer (c.globalIO, bypass, buffer, *midiBuffer);
+                return ! bypass;
             }
         }
 
@@ -1049,10 +1197,8 @@ private:
         ProcessOp (const Node::Ptr& n,
                    const Array<int>& audioChannelsUsed,
                    int totalNumChans,
-                   int midiBufferIndex,
-                   AudioBuffer<float>& tempBuffer)
+                   int midiBufferIndex)
             : NodeOp (n, audioChannelsUsed, totalNumChans, midiBufferIndex),
-              temporaryBuffer (tempBuffer),
               bypassMix (n->isBypassedByGraph() ? 1.0f : 0.0f)
         {
             // Room to crossfade a block as large as the processor was prepared for
@@ -1063,8 +1209,16 @@ private:
             {
                 dryBuffer.setSize (jmax (1, totalNumChans), blockSize);
                 bypassFadeStep = (float) (1.0 / jmax (1.0, sampleRate * bypassFadeSeconds));
+
+                // A node in single precision in a graph in double converts through a buffer of
+                // its own, not one shared by all such nodes, so that two can process at once
+                // (see AudioProcessorGraph::setParallelProcessing())
+                if (std::is_same_v<FloatType, double> && ! this->processor.isUsingDoublePrecision())
+                    temporaryBuffer.setSize (jmax (1, totalNumChans), blockSize);
             }
         }
+
+        bool isPluginOp() const noexcept override   { return true; }
 
         void processWithBuffer (const GlobalIO&, bool bypass, AudioBuffer<FloatType>& audio, MidiBuffer& midi) final
         {
@@ -1187,7 +1341,7 @@ private:
                 p.processBlock (audio, midi);
         }
 
-        AudioBuffer<float>& temporaryBuffer;
+        AudioBuffer<float> temporaryBuffer;
 
         // How far the output has faded from processed (0) to bypassed (1)
         static constexpr double bypassFadeSeconds = 0.015;
@@ -1222,6 +1376,8 @@ private:
             if (! bypass)
                 g.midiOut.addEvents (midi, 0, audio.getNumSamples(), 0);
         }
+
+        void getGlobalAccess (GraphOpAccess& a) const override   { a.writes.push_back (GraphOpAccess::midiOut); }
     };
 
     struct AudioInOp final : public NodeOp
@@ -1250,11 +1406,479 @@ private:
             for (int i = jmin (g.audioOut.getNumChannels(), audio.getNumChannels()); --i >= 0;)
                 g.audioOut.addFrom (i, 0, audio, i, 0, audio.getNumSamples());
         }
+
+        void getGlobalAccess (GraphOpAccess& a) const override
+        {
+            a.reads.push_back (GraphOpAccess::audioOut);
+            a.writes.push_back (GraphOpAccess::audioOut);
+        }
     };
 
     std::vector<std::unique_ptr<RenderOp>> renderOps;
 
-    std::unique_ptr<AudioBuffer<float>> precisionConversionBuffer = std::make_unique<AudioBuffer<float>>();
+public:
+    //==============================================================================
+    /*  Rendering in parallel (see AudioProcessorGraph::setParallelProcessing()).
+
+        The ops run in the order the builder made them when rendering on one thread. To run them
+        on several, each op is given the ops that must run before it: those that last wrote what
+        it reads, and those that last wrote or since read what it writes. Every buffer then sees
+        its ops in the same order as on one thread, so the output is the same, bit for bit, and
+        sources added together into one input are added in the same order.
+
+        Most ops are small (copies, clears, adds), so they're grouped into tasks, which is what
+        one thread runs at a time: a chain of ops each with only the next after it, and an op
+        that's only a step towards one task (a clear, a copy) joins that task. A task's ops run in
+        their order on one thread.
+
+        Needs the sequence built without reusing buffers, so branches don't share any.
+    */
+    struct ParallelPlan
+    {
+        std::vector<RenderOp*> taskOps;         // each task's ops, in the order they'd render on one thread
+        std::vector<uint32> taskOpStarts;       // per task, and one past the last
+        std::vector<NodeOp*> taskPlugins;       // each task's plug-in ops, whose loads it adds up
+        std::vector<uint32> taskPluginStarts;
+        std::vector<uint32> numPredecessors, successorStarts, successors, roots;
+        int width = 0;                          // the most tasks that can run at once
+
+        // The audio thread's, each block. Tasks are numbered in an order they can run in
+        std::vector<float> expected, priority, measured, measuredAfter;
+        std::vector<uint8> pinned;
+        std::vector<uint32> rootOrder;
+        AudioGraphWorkers::TaskGraph taskGraph;
+    };
+
+    void buildParallelPlan()
+    {
+        const auto numOps = (int) renderOps.size();
+        std::vector<std::vector<int>> preds ((size_t) numOps), succs ((size_t) numOps);
+
+        // Each op's predecessors, from what it reads and writes
+        {
+            struct Resource
+            {
+                int lastWriter = -1;
+                std::vector<int> readersSince;
+            };
+
+            std::unordered_map<int64, Resource> resources;
+            GraphOpAccess access;
+
+            for (int j = 0; j < numOps; ++j)
+            {
+                access.reads.clear();
+                access.writes.clear();
+                renderOps[(size_t) j]->getAccess (access);
+
+                auto& p = preds[(size_t) j];
+
+                for (const auto r : access.reads)
+                    if (const auto it = resources.find (r); it != resources.end() && it->second.lastWriter >= 0)
+                        p.push_back (it->second.lastWriter);
+
+                for (const auto w : access.writes)
+                {
+                    const auto& resource = resources[w];
+
+                    if (resource.lastWriter >= 0)
+                        p.push_back (resource.lastWriter);
+
+                    p.insert (p.end(), resource.readersSince.begin(), resource.readersSince.end());
+                }
+
+                std::sort (p.begin(), p.end());
+                p.erase (std::unique (p.begin(), p.end()), p.end());
+                p.erase (std::remove (p.begin(), p.end(), j), p.end());
+
+                for (const auto i : p)
+                    succs[(size_t) i].push_back (j);
+
+                for (const auto r : access.reads)
+                    if (std::find (access.writes.begin(), access.writes.end(), r) == access.writes.end())
+                        resources[r].readersSince.push_back (j);
+
+                for (const auto w : access.writes)
+                {
+                    auto& resource = resources[w];
+                    resource.lastWriter = j;
+                    resource.readersSince.clear();
+                }
+            }
+        }
+
+        // Group the ops into tasks
+        std::vector<int> group ((size_t) numOps);
+        std::iota (group.begin(), group.end(), 0);
+
+        const auto find = [&group] (int x)
+        {
+            while (group[(size_t) x] != x)
+            {
+                group[(size_t) x] = group[(size_t) group[(size_t) x]];
+                x = group[(size_t) x];
+            }
+
+            return x;
+        };
+
+        const auto unite = [&] (int a, int b)
+        {
+            a = find (a);
+            b = find (b);
+
+            if (a != b)
+                group[(size_t) jmax (a, b)] = jmin (a, b);
+        };
+
+        // A chain: an op whose only predecessor has it as its only successor
+        for (int j = 0; j < numOps; ++j)
+            if (preds[(size_t) j].size() == 1 && succs[(size_t) preds[(size_t) j].front()].size() == 1)
+                unite (j, preds[(size_t) j].front());
+
+        // A group with no plug-in in it, which is only a step towards one other group, joins that
+        // group. Nothing else waits for it, so nothing is held up by its waiting for the other
+        // group's predecessors too
+        for (bool changed = true; changed;)
+        {
+            changed = false;
+            std::vector<bool> hasPlugin ((size_t) numOps, false);
+            std::vector<std::set<int>> groupSuccs ((size_t) numOps);
+
+            for (int j = 0; j < numOps; ++j)
+            {
+                const auto g = find (j);
+
+                if (auto* nodeOp = renderOps[(size_t) j]->asNodeOp(); nodeOp != nullptr && nodeOp->isPluginOp())
+                    hasPlugin[(size_t) g] = true;
+
+                for (const auto k : succs[(size_t) j])
+                    if (const auto h = find (k); h != g)
+                        groupSuccs[(size_t) g].insert (h);
+            }
+
+            for (int g = 0; g < numOps; ++g)
+            {
+                if (find (g) != g || hasPlugin[(size_t) g] || groupSuccs[(size_t) g].size() != 1)
+                    continue;
+
+                unite (g, *groupSuccs[(size_t) g].begin());
+                changed = true;
+                break;
+            }
+        }
+
+        // The groups' edges, then their order: each after all its predecessors
+        std::map<int, int> groupIndex;
+
+        for (int j = 0; j < numOps; ++j)
+            groupIndex.emplace (find (j), 0);
+
+        const auto numTasks = (int) groupIndex.size();
+        std::vector<int> groupRoots;
+
+        for (auto& [root, index] : groupIndex)
+        {
+            index = (int) groupRoots.size();
+            groupRoots.push_back (root);
+        }
+
+        std::vector<std::set<int>> taskSuccs ((size_t) numTasks), taskPreds ((size_t) numTasks);
+
+        for (int j = 0; j < numOps; ++j)
+        {
+            const auto a = groupIndex[find (j)];
+
+            for (const auto k : succs[(size_t) j])
+            {
+                const auto b = groupIndex[find (k)];
+
+                if (a != b)
+                {
+                    taskSuccs[(size_t) a].insert (b);
+                    taskPreds[(size_t) b].insert (a);
+                }
+            }
+        }
+
+        std::vector<int> order, waiting ((size_t) numTasks);
+        std::vector<int> level ((size_t) numTasks, 0);
+        order.reserve ((size_t) numTasks);
+
+        for (int t = 0; t < numTasks; ++t)
+        {
+            waiting[(size_t) t] = (int) taskPreds[(size_t) t].size();
+
+            if (waiting[(size_t) t] == 0)
+                order.push_back (t);
+        }
+
+        for (size_t i = 0; i < order.size(); ++i)
+        {
+            for (const auto succ : taskSuccs[(size_t) order[i]])
+            {
+                level[(size_t) succ] = jmax (level[(size_t) succ], level[(size_t) order[i]] + 1);
+
+                if (--waiting[(size_t) succ] == 0)
+                    order.push_back (succ);
+            }
+        }
+
+        if ((int) order.size() != numTasks)
+        {
+            jassertfalse;   // the ops can't have a cycle, as each depends only on earlier ones
+            return;
+        }
+
+        std::vector<int> taskNumber ((size_t) numTasks);
+
+        for (int i = 0; i < numTasks; ++i)
+            taskNumber[(size_t) order[(size_t) i]] = i;
+
+        auto newPlan = std::make_unique<ParallelPlan>();
+        auto& p = *newPlan;
+
+        std::vector<std::vector<int>> opsOfTask ((size_t) numTasks);
+
+        for (int j = 0; j < numOps; ++j)
+            opsOfTask[(size_t) taskNumber[(size_t) groupIndex[find (j)]]].push_back (j);
+
+        std::map<int, int> perLevel;
+
+        for (int i = 0; i < numTasks; ++i)
+        {
+            const auto t = order[(size_t) i];
+
+            p.taskOpStarts.push_back ((uint32) p.taskOps.size());
+            p.taskPluginStarts.push_back ((uint32) p.taskPlugins.size());
+
+            for (const auto j : opsOfTask[(size_t) i])
+            {
+                auto* op = renderOps[(size_t) j].get();
+                p.taskOps.push_back (op);
+
+                if (auto* nodeOp = op->asNodeOp(); nodeOp != nullptr && nodeOp->isPluginOp())
+                    p.taskPlugins.push_back (nodeOp);
+            }
+
+            p.numPredecessors.push_back ((uint32) taskPreds[(size_t) t].size());
+            p.successorStarts.push_back ((uint32) p.successors.size());
+
+            std::vector<uint32> numbered;
+
+            for (const auto succ : taskSuccs[(size_t) t])
+                numbered.push_back ((uint32) taskNumber[(size_t) succ]);
+
+            std::sort (numbered.begin(), numbered.end());
+            p.successors.insert (p.successors.end(), numbered.begin(), numbered.end());
+
+            if (taskPreds[(size_t) t].empty())
+                p.roots.push_back ((uint32) i);
+
+            p.width = jmax (p.width, ++perLevel[level[(size_t) t]]);
+        }
+
+        p.taskOpStarts.push_back ((uint32) p.taskOps.size());
+        p.taskPluginStarts.push_back ((uint32) p.taskPlugins.size());
+        p.successorStarts.push_back ((uint32) p.successors.size());
+
+        p.expected.resize ((size_t) numTasks, 0.0f);
+        p.priority.resize ((size_t) numTasks, 0.0f);
+        p.measured.resize ((size_t) numTasks, 0.0f);
+        p.measuredAfter.resize ((size_t) numTasks, 0.0f);
+        p.pinned.resize ((size_t) numTasks, 0);
+        p.rootOrder = p.roots;
+
+        auto& g = p.taskGraph;
+        g.numTasks = numTasks;
+        g.numPredecessors = p.numPredecessors.data();
+        g.successorStarts = p.successorStarts.data();
+        g.successors = p.successors.data();
+        g.roots = p.rootOrder.data();
+        g.numRoots = (int) p.rootOrder.size();
+        g.priority = p.priority.data();
+        g.pinned = p.pinned.data();
+        g.runTask = [] (void* context, int task)
+        {
+            auto& self = *static_cast<GraphRenderSequence*> (context);
+            const auto& plan = *self.parallelPlan;
+
+            for (auto i = plan.taskOpStarts[(size_t) task]; i < plan.taskOpStarts[(size_t) task + 1]; ++i)
+                plan.taskOps[i]->process (*self.currentContext);
+        };
+        g.context = this;
+
+        parallelPlan = std::move (newPlan);
+    }
+
+    struct PlanSize
+    {
+        int numOps = 0, numTasks = 0, width = 0;
+    };
+
+    PlanSize getPlanSize() const
+    {
+        if (parallelPlan == nullptr)
+            return { (int) renderOps.size(), 0, 0 };
+
+        return { (int) renderOps.size(), parallelPlan->taskGraph.numTasks, parallelPlan->width };
+    }
+
+    // Whether to render this block on the workers too. Only while the graph's load is high and
+    // spreading it helps; quick to start, as a node unbypassed or an instrument played can raise
+    // the load at once, and slow to stop, so it doesn't go back and forth
+    bool chooseParallel (const GraphParallelRequest& request, int numSamples)
+    {
+        auto& p = *parallelPlan;
+        const auto numTasks = p.taskGraph.numTasks;
+
+        float expectedTotal = 0.0f, measuredTotal = 0.0f, averageTotal = 0.0f;
+
+        for (int t = 0; t < numTasks; ++t)
+        {
+            float expected = 0.0f, average = 0.0f;
+            uint8 pinned = 0;
+
+            for (auto i = p.taskPluginStarts[(size_t) t]; i < p.taskPluginStarts[(size_t) t + 1]; ++i)
+            {
+                auto* op = p.taskPlugins[i];
+                const auto& node = op->getNode();
+                const auto load = node.getProcessingLoad();
+
+                // What it's expected to take: while it's processing in earnest, what it takes
+                // when busy, so an instrument waiting for notes counts as it will when played.
+                // Whether it is, as of its last block: the processor's suspended flag belongs to
+                // the message thread
+                expected += op->lastActive ? jmax (load.busy, load.average) : load.average;
+                average += load.average;
+                measuredTotal += op->lastLoad;
+                pinned |= node.runsOnRenderingThread() ? 1 : 0;
+            }
+
+            p.expected[(size_t) t] = expected;
+            p.measured[(size_t) t] = average;
+            p.pinned[(size_t) t] = pinned;
+            expectedTotal += expected;
+            averageTotal += average;
+        }
+
+        // Each task's priority: its load and the longest chain after it, so the longest chain
+        // starts first. And the longest chain as measured, on average, to show
+        float criticalPath = 0.0f, measuredCriticalPath = 0.0f;
+
+        for (int t = numTasks; --t >= 0;)
+        {
+            float after = 0.0f, measuredAfter = 0.0f;
+
+            for (auto i = p.successorStarts[(size_t) t]; i < p.successorStarts[(size_t) t + 1]; ++i)
+            {
+                after = jmax (after, p.priority[p.successors[i]]);
+                measuredAfter = jmax (measuredAfter, p.measuredAfter[p.successors[i]]);
+            }
+
+            p.priority[(size_t) t] = p.expected[(size_t) t] + after;
+            p.measuredAfter[(size_t) t] = p.measured[(size_t) t] + measuredAfter;
+            criticalPath = jmax (criticalPath, p.priority[(size_t) t]);
+            measuredCriticalPath = jmax (measuredCriticalPath, p.measuredAfter[(size_t) t]);
+        }
+
+        // The roots, most urgent first
+        for (size_t i = 1; i < p.rootOrder.size(); ++i)
+        {
+            const auto root = p.rootOrder[i];
+            auto j = i;
+
+            for (; j > 0 && p.priority[p.rootOrder[j - 1]] < p.priority[root]; --j)
+                p.rootOrder[j] = p.rootOrder[j - 1];
+
+            p.rootOrder[j] = root;
+        }
+
+        const auto blockSeconds = request.sampleRate > 0.0 ? numSamples / request.sampleRate : 0.0;
+
+        if (blockSeconds <= 0.0)
+            return false;
+
+        // The highest load measured over the last 2 to 4 seconds
+        windowPeak = jmax (windowPeak, measuredTotal);
+        windowSeconds += blockSeconds;
+
+        if (windowSeconds >= 2.0)
+        {
+            lastWindowPeak = std::exchange (windowPeak, 0.0f);
+            windowSeconds = 0.0;
+        }
+
+        const auto load = jmax (expectedTotal, windowPeak, lastWindowPeak);
+
+        // Waking the workers takes some tens of microseconds
+        const auto wakeCost = (float) (40.0e-6 / blockSeconds);
+        const auto helps = criticalPath + wakeCost < 0.8f * expectedTotal;
+
+        if (request.mode == AudioProcessorGraph::ParallelMode::always)
+        {
+            inParallel = true;
+        }
+        else if (! inParallel)
+        {
+            if (load > 0.45f && helps)
+            {
+                inParallel = true;
+                secondsNotNeeded = 0.0;
+            }
+        }
+        else if (load < 0.30f || ! helps)
+        {
+            secondsNotNeeded += blockSeconds;
+
+            if (secondsNotNeeded >= 10.0)
+                inParallel = false;
+        }
+        else
+        {
+            secondsNotNeeded = 0.0;
+        }
+
+        if (request.state != nullptr)
+        {
+            request.state->expectedLoad.store (expectedTotal, std::memory_order_relaxed);
+            request.state->criticalPath.store (criticalPath, std::memory_order_relaxed);
+            request.state->measuredLoad.store (averageTotal, std::memory_order_relaxed);
+            request.state->measuredCriticalPath.store (measuredCriticalPath, std::memory_order_relaxed);
+            request.state->renderingInParallel.store (inParallel, std::memory_order_relaxed);
+        }
+
+        return inParallel;
+    }
+
+    bool renderInParallel (const Context& context, const GraphParallelRequest* request)
+    {
+        if (request == nullptr || parallelPlan == nullptr || request->workers == nullptr
+            || request->mode == AudioProcessorGraph::ParallelMode::off)
+        {
+            if (request != nullptr && request->state != nullptr)
+                request->state->renderingInParallel.store (false, std::memory_order_relaxed);
+
+            return false;
+        }
+
+        if (! chooseParallel (*request, context.numSamples))
+            return false;
+
+        currentContext = &context;
+        const auto helpers = jmax (1, parallelPlan->width - 1);
+        const auto rendered = request->workers->run (parallelPlan->taskGraph, helpers);
+        currentContext = nullptr;
+        return rendered;
+    }
+
+    std::unique_ptr<ParallelPlan> parallelPlan;
+    const Context* currentContext = nullptr;    // while the workers render a block
+
+    // The audio thread's
+    bool inParallel = false;
+    double secondsNotNeeded = 0.0, windowSeconds = 0.0;
+    float windowPeak = 0.0f, lastWindowPeak = 0.0f;
 };
 
 //==============================================================================
@@ -1278,17 +1902,21 @@ public:
 
     static constexpr auto midiChannelIndex = AudioProcessorGraph::midiChannelIndex;
 
+    // With reuseBuffers false, every buffer belongs to one node's output, or one copy, for the
+    // whole block, as rendering in parallel needs: a buffer freed by one branch and taken by
+    // another would make the second wait for the first
     template <typename FloatType>
-    static SequenceAndLatency build (const Nodes& n, const Connections& c)
+    static SequenceAndLatency build (const Nodes& n, const Connections& c, bool reuseBuffers)
     {
         GraphRenderSequence<FloatType> sequence;
-        const RenderSequenceBuilder builder (n, c, sequence);
+        const RenderSequenceBuilder builder (n, c, sequence, reuseBuffers);
         return { std::move (sequence), builder.totalLatency };
     }
 
 private:
     //==============================================================================
     const Array<Node*> orderedNodes;
+    const bool reuseBuffers;
 
     struct AssignedBuffer
     {
@@ -1403,7 +2031,7 @@ private:
         if (sources.empty())
         {
             if (inputChan >= numOuts)
-                return readOnlyEmptyBufferIndex;
+                return getSilentInputBuffer (sequence);
 
             auto index = getFreeBuffer (audioBuffers);
             sequence.addClearChannelOp (index);
@@ -1426,7 +2054,7 @@ private:
                 // output there, which every node given it then reads, its own next block included.
                 // Otherwise a cleared buffer of its own, as for an unconnected input
                 if (inputChan >= numOuts)
-                    return readOnlyEmptyBufferIndex;
+                    return getSilentInputBuffer (sequence);
 
                 bufIndex = getFreeBuffer (audioBuffers);
                 sequence.addClearChannelOp (bufIndex);
@@ -1711,8 +2339,30 @@ private:
     }
 
     //==============================================================================
-    static int getFreeBuffer (Array<AssignedBuffer>& buffers)
+    // Silence for a channel the node only reads. The shared read-only buffer, unless buffers
+    // aren't reused: then one of its own, cleared each block, so a node that writes to what it
+    // should only read, running at the same time as others, can't spoil their silence
+    template <typename RenderSequence>
+    int getSilentInputBuffer (RenderSequence& sequence)
     {
+        if (reuseBuffers)
+            return readOnlyEmptyBufferIndex;
+
+        const auto index = getFreeBuffer (audioBuffers);
+        sequence.addClearChannelOp (index);
+        return index;
+    }
+
+    int getFreeBuffer (Array<AssignedBuffer>& buffers) const
+    {
+        // A new one each time, held by no node's output yet, so it's never handed out again
+        if (! reuseBuffers)
+        {
+            buffers.add (AssignedBuffer::createFree());
+            buffers.getReference (buffers.size() - 1).setAssignedToNonExistentNode();
+            return buffers.size() - 1;
+        }
+
         for (int i = 1; i < buffers.size(); ++i)
             if (buffers.getReference (i).isFree())
                 return i;
@@ -1767,8 +2417,8 @@ private:
     }
 
     template <typename RenderSequence>
-    RenderSequenceBuilder (const Nodes& n, const Connections& c, RenderSequence& sequence)
-        : orderedNodes (createOrderedNodeList (n, c))
+    RenderSequenceBuilder (const Nodes& n, const Connections& c, RenderSequence& sequence, bool reuse)
+        : orderedNodes (createOrderedNodeList (n, c)), reuseBuffers (reuse)
     {
         audioBuffers.add (AssignedBuffer::createReadOnlyEmpty()); // first buffer is read-only zeros
         midiBuffers .add (AssignedBuffer::createReadOnlyEmpty());
@@ -1778,8 +2428,12 @@ private:
         for (int i = 0; i < orderedNodes.size(); ++i)
         {
             createRenderingOpsForNode (c, reversed, sequence, *orderedNodes.getUnchecked (i), i);
-            markAnyUnusedBuffersAsFree (reversed, audioBuffers, i);
-            markAnyUnusedBuffersAsFree (reversed, midiBuffers, i);
+
+            if (reuseBuffers)
+            {
+                markAnyUnusedBuffersAsFree (reversed, audioBuffers, i);
+                markAnyUnusedBuffersAsFree (reversed, midiBuffers, i);
+            }
         }
 
         sequence.numBuffersNeeded = audioBuffers.size();
@@ -1799,20 +2453,27 @@ class RenderSequence
 public:
     using AudioGraphIOProcessor = AudioProcessorGraph::AudioGraphIOProcessor;
 
-    RenderSequence (const PrepareSettings s, const Nodes& n, const Connections& c)
-        : RenderSequence (s, s.precision == AudioProcessor::ProcessingPrecision::singlePrecision
-                                ? RenderSequenceBuilder::build<float>  (n, c)
-                                : RenderSequenceBuilder::build<double> (n, c))
+    // With parallel, ready to render on workers too (see AudioProcessorGraph::setParallelProcessing())
+    RenderSequence (const PrepareSettings s, const Nodes& n, const Connections& c, bool parallel)
+        : RenderSequence (s, parallel, n, c)
     {
     }
 
     template <typename FloatType>
-    void process (AudioBuffer<FloatType>& audio, MidiBuffer& midi, AudioPlayHead* playHead)
+    void process (AudioBuffer<FloatType>& audio, MidiBuffer& midi, AudioPlayHead* playHead,
+                  const GraphParallelRequest* parallel = nullptr)
     {
         if (auto* s = std::get_if<GraphRenderSequence<FloatType>> (&sequence.sequence))
-            s->perform (audio, midi, playHead);
+            s->perform (audio, midi, playHead, parallel);
         else
             jassertfalse; // Not prepared for this audio format!
+    }
+
+    auto getPlanSize() const
+    {
+        typename GraphRenderSequence<float>::PlanSize size;
+        visitRenderSequence (*this, [&] (const auto& seq) { size = { seq.getPlanSize().numOps, seq.getPlanSize().numTasks, seq.getPlanSize().width }; });
+        return size;
     }
 
     int getLatencySamples() const { return sequence.latencySamples; }
@@ -1827,10 +2488,26 @@ private:
         jassertfalse;
     }
 
-    RenderSequence (const PrepareSettings s, SequenceAndLatency&& built)
+    RenderSequence (const PrepareSettings s, bool parallel, const Nodes& n, const Connections& c)
+        : RenderSequence (s,
+                          s.precision == AudioProcessor::ProcessingPrecision::singlePrecision
+                              ? RenderSequenceBuilder::build<float>  (n, c, ! parallel)
+                              : RenderSequenceBuilder::build<double> (n, c, ! parallel),
+                          parallel)
+    {
+    }
+
+    RenderSequence (const PrepareSettings s, SequenceAndLatency&& built, bool parallel)
         : settings (s), sequence (std::move (built))
     {
-        visitRenderSequence (*this, [&] (auto& seq) { seq.prepareBuffers (settings.blockSize); });
+        // The plan after the sequence is in its place, as its tasks point back to it
+        visitRenderSequence (*this, [&] (auto& seq)
+        {
+            seq.prepareBuffers (settings.blockSize, settings.sampleRate);
+
+            if (parallel)
+                seq.buildParallelPlan();
+        });
     }
 
     PrepareSettings settings;
@@ -2143,7 +2820,11 @@ public:
         // Only process if the graph has the correct blockSize, sampleRate etc.
         if (state != nullptr && state->getSettings() == nodeStates.getLastRequestedSettings())
         {
-            state->process (audio, midi, playHead);
+            const GraphParallelRequest request { parallelWorkers.load (std::memory_order_acquire),
+                                                 parallelMode.load (std::memory_order_relaxed),
+                                                 state->getSettings().sampleRate,
+                                                 &parallelState };
+            state->process (audio, midi, playHead, &request);
         }
         else
         {
@@ -2230,8 +2911,13 @@ private:
 
             if (std::exchange (lastBuiltSequence, newSignature) != newSignature)
             {
-                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, connections);
+                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, connections, buildForParallel);
                 owner->setLatencySamples (sequence->getLatencySamples());
+
+                const auto size = sequence->getPlanSize();
+                builtOps = size.numOps;
+                builtTasks = size.numTasks;
+                builtWidth = size.width;
                 renderSequenceExchange.set (std::move (sequence));
             }
         }
@@ -2241,6 +2927,42 @@ private:
             renderSequenceExchange.set (nullptr);
         }
     }
+
+public:
+    void setParallelProcessing (AudioGraphWorkers* workers, ParallelMode mode)
+    {
+        const auto wanted = workers != nullptr && mode != ParallelMode::off;
+
+        parallelWorkers.store (workers, std::memory_order_release);
+        parallelMode.store (mode, std::memory_order_relaxed);
+
+        if (std::exchange (buildForParallel, wanted) != wanted)
+        {
+            lastBuiltSequence.reset();
+            rebuild (RebuildKind::syncIfMainThread);
+        }
+    }
+
+    ParallelInfo getParallelInfo() const
+    {
+        ParallelInfo info;
+        info.numOps = builtOps;
+        info.numTasks = builtTasks;
+        info.width = builtWidth;
+        info.renderingInParallel = parallelState.renderingInParallel.load (std::memory_order_relaxed);
+        info.expectedLoad = parallelState.expectedLoad.load (std::memory_order_relaxed);
+        info.criticalPath = parallelState.criticalPath.load (std::memory_order_relaxed);
+        info.measuredLoad = parallelState.measuredLoad.load (std::memory_order_relaxed);
+        info.measuredCriticalPath = parallelState.measuredCriticalPath.load (std::memory_order_relaxed);
+        return info;
+    }
+
+private:
+    std::atomic<AudioGraphWorkers*> parallelWorkers { nullptr };
+    std::atomic<ParallelMode> parallelMode { ParallelMode::off };
+    GraphParallelState parallelState;
+    bool buildForParallel = false;                  // the message thread's
+    int builtOps = 0, builtTasks = 0, builtWidth = 0;
 
     AudioProcessorGraph* owner = nullptr;
     Nodes nodes;
@@ -2277,6 +2999,8 @@ bool AudioProcessorGraph::disconnectNode (NodeID nodeID, UpdateKind updateKind) 
 void AudioProcessorGraph::releaseResources()                                                                { return pimpl->releaseResources(); }
 bool AudioProcessorGraph::removeIllegalConnections (UpdateKind updateKind)                                  { return pimpl->removeIllegalConnections (updateKind); }
 void AudioProcessorGraph::rebuild()                                                                         { return pimpl->rebuild (UpdateKind::sync); }
+void AudioProcessorGraph::setParallelProcessing (AudioGraphWorkers* w, ParallelMode m)                      { pimpl->setParallelProcessing (w, m); }
+AudioProcessorGraph::ParallelInfo AudioProcessorGraph::getParallelInfo() const                              { return pimpl->getParallelInfo(); }
 void AudioProcessorGraph::reset()                                                                           { return pimpl->reset(); }
 bool AudioProcessorGraph::canConnect (const Connection& c) const                                            { return pimpl->canConnect (c); }
 bool AudioProcessorGraph::isConnected (const Connection& c) const noexcept                                  { return pimpl->isConnected (c); }

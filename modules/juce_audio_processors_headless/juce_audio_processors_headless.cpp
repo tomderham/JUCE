@@ -55,6 +55,7 @@
 #include <juce_audio_processors_headless/processors/juce_AudioProcessor.cpp>
 #include <juce_audio_processors_headless/processors/juce_PluginDescription.cpp>
 #include <juce_audio_processors_headless/processors/juce_AudioPluginInstance.cpp>
+#include <juce_audio_processors_headless/processors/juce_AudioGraphWorkers.cpp>
 #include <juce_audio_processors_headless/processors/juce_AudioProcessorGraph.cpp>
 #include <juce_audio_processors_headless/format/juce_AudioPluginFormat.cpp>
 #include <juce_audio_processors_headless/utilities/juce_AudioProcessorParameterWithID.cpp>

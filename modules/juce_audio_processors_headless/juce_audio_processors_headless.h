@@ -145,6 +145,7 @@
 #include <juce_audio_processors_headless/processors/juce_AudioProcessor.h>
 #include <juce_audio_processors_headless/processors/juce_PluginDescription.h>
 #include <juce_audio_processors_headless/processors/juce_AudioPluginInstance.h>
+#include <juce_audio_processors_headless/processors/juce_AudioGraphWorkers.h>
 #include <juce_audio_processors_headless/processors/juce_AudioProcessorGraph.h>
 #include <juce_audio_processors_headless/format/juce_AudioPluginFormat.h>
 #include <juce_audio_processors_headless/utilities/juce_AudioProcessorParameterWithID.h>

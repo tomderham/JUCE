@@ -186,6 +186,69 @@ public:
         void setOutputMuted (bool shouldBeMuted) noexcept   { outputMuted = shouldBeMuted; }
         bool isOutputMuted() const noexcept                 { return outputMuted; }
 
+        //==============================================================================
+        /** How long the node takes to process, as a fraction of the block's duration: 1.0 takes
+            the whole block.
+        */
+        struct ProcessingLoad
+        {
+            float average = 0.0f;   // over about the last 300 ms
+            float peak = 0.0f;      // the highest lately, falling over about a second
+            float busy = 0.0f;      // the highest while it's been processing in earnest, halving
+                                    // each minute: an instrument's load while it's played, even
+                                    // while it waits for notes
+        };
+
+        /** The node's load, measured as it renders. Any thread. */
+        ProcessingLoad getProcessingLoad() const noexcept
+        {
+            return { loadAverage.load (std::memory_order_relaxed),
+                     loadPeak.load (std::memory_order_relaxed),
+                     loadBusy.load (std::memory_order_relaxed) };
+        }
+
+        /** Raises the node's busy load to at least this, e.g. to what the same plug-in was
+            measured at before, so its first notes after loading are counted before it's played.
+            Any thread.
+        */
+        void setBusyLoadHint (float busyLoad) noexcept
+        {
+            if (busyLoad > loadBusy.load (std::memory_order_relaxed))
+                loadBusy.store (busyLoad, std::memory_order_relaxed);
+        }
+
+        /** Keeps the node on the thread rendering the graph, when the graph renders in parallel
+            (see AudioProcessorGraph::setParallelProcessing()), so it never runs at the same time
+            as another node kept there. For processors that share state with others. Any thread;
+            takes effect from the next block.
+        */
+        void setRunsOnRenderingThread (bool shouldRunOnRenderingThread) noexcept   { renderingThreadOnly = shouldRunOnRenderingThread; }
+        bool runsOnRenderingThread() const noexcept                                 { return renderingThreadOnly; }
+
+        /** @internal
+
+            The graph, after processing the node: its load this block, the block's duration, and
+            whether it processed in earnest (not suspended, bypassed or muted). From one thread
+            at a time.
+        */
+        void updateProcessingLoad (float load, double blockSeconds, bool processedInEarnest) noexcept
+        {
+            if (! exactlyEqual (blockSeconds, lastBlockSeconds))
+            {
+                lastBlockSeconds = blockSeconds;
+                averageFactor = (float) (1.0 - std::exp (-blockSeconds / 0.3));
+                peakDecay = (float) std::exp (-blockSeconds / 1.0);
+                busyDecay = (float) std::exp2 (-blockSeconds / 60.0);
+            }
+
+            const auto average = loadAverage.load (std::memory_order_relaxed);
+            loadAverage.store (average + averageFactor * (load - average), std::memory_order_relaxed);
+            loadPeak.store (jmax (load, loadPeak.load (std::memory_order_relaxed) * peakDecay), std::memory_order_relaxed);
+
+            if (processedInEarnest)
+                loadBusy.store (jmax (load, loadBusy.load (std::memory_order_relaxed) * busyDecay), std::memory_order_relaxed);
+        }
+
         /** @internal
 
             To create a new node, use AudioProcessorGraph::addNode.
@@ -199,7 +262,12 @@ public:
     private:
         //==============================================================================
         std::unique_ptr<AudioProcessor> processor;
-        std::atomic<bool> bypassed { false }, outputMuted { false }, hostBypass { false };
+        std::atomic<bool> bypassed { false }, outputMuted { false }, hostBypass { false }, renderingThreadOnly { false };
+        std::atomic<float> loadAverage { 0.0f }, loadPeak { 0.0f }, loadBusy { 0.0f };
+
+        // The thread processing the node's
+        double lastBlockSeconds = 0.0;
+        float averageFactor = 1.0f, peakDecay = 0.0f, busyDecay = 0.0f;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Node)
     };
@@ -456,6 +524,47 @@ public:
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AudioGraphIOProcessor)
     };
+
+    //==============================================================================
+    /** Whether the graph renders its nodes on several threads. */
+    enum class ParallelMode
+    {
+        off,        // on the thread calling processBlock() only, as it always has
+        automatic,  // on the workers too, while the graph's load is high and spreading it helps
+        always      // on the workers too, whatever the load: for testing
+    };
+
+    /** Renders the graph's nodes on these workers as well as the thread calling processBlock(),
+        in the mode given. Nodes on different branches run at the same time; the output is the
+        same, bit for bit, as rendering on one thread.
+
+        Turning it on or off rebuilds the graph's render sequence, as rendering in parallel needs
+        each node's outputs in buffers of their own. The workers must outlive the graph, or be
+        taken from it with setParallelProcessing (nullptr, ParallelMode::off) while it isn't
+        rendering. Call from the message thread.
+    */
+    void setParallelProcessing (AudioGraphWorkers* workers, ParallelMode mode);
+
+    /** The current render sequence's tasks, for diagnostics and tests. */
+    struct ParallelInfo
+    {
+        int numOps = 0;              // render ops, which nodes and the copies between them make
+        int numTasks = 0;            // the ops, grouped into what one thread runs at a time
+        int width = 0;               // the most tasks that can run at once
+        bool renderingInParallel = false;
+        // What the parallel mode plans with, as fractions of the block: all the nodes' loads
+        // together, each a node's busy peak while it's active, and the longest chain's, the
+        // least rendering in parallel can take. Deliberately high, so it goes parallel in time
+        float expectedLoad = 0.0f;
+        float criticalPath = 0.0f;
+
+        // The same as measured: each node's average load
+        float measuredLoad = 0.0f;
+        float measuredCriticalPath = 0.0f;
+    };
+
+    /** What the last render sequence built, and what the audio thread last decided. */
+    ParallelInfo getParallelInfo() const;
 
     //==============================================================================
     const String getName() const override;
