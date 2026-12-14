@@ -934,7 +934,7 @@ public:
     /** Returns true if processing is currently suspended.
         @see suspendProcessing
     */
-    bool isSuspended() const noexcept                                   { return suspended; }
+    bool isSuspended() const noexcept                                   { return suspended.load(); }
 
     /** A plugin can override this to be told when it should reset any playing voices.
 
@@ -1647,7 +1647,9 @@ private:
     AudioProcessorEditor* activeEditor = nullptr;
     double currentSampleRate = 0;
     int blockSize = 0, latencySamples = 0;
-    bool suspended = false;
+    // Atomic: set on the message thread, read where the processor renders, which can be
+    // several threads (see AudioProcessorGraph::setParallelProcessing())
+    std::atomic<bool> suspended { false };
     std::atomic<bool> nonRealtime { false };
     ProcessingPrecision processingPrecision = singlePrecision;
     CriticalSection callbackLock, listenerLock, activeEditorLock;
