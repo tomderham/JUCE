@@ -207,6 +207,15 @@ public:
     */
     void setMinimised (bool shouldMinimise);
 
+    /** On macOS, where zooming the window takes it: its green title-bar button, or Window > Zoom.
+
+        Called each time the window is zoomed, so it can switch between two sizes, e.g. one that
+        fits its content and the size it was before. Returns its new bounds on the screen, without
+        the native title bar, or nothing to zoom as usual: as large as its constrainer allows, and
+        back.
+    */
+    virtual std::optional<Rectangle<int>> getZoomTarget()   { return {}; }
+
     /** Returns true if the window has been placed in kiosk-mode.
         @see Desktop::setKioskComponent
     */

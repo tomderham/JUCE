@@ -2909,6 +2909,11 @@ struct JuceNSWindowClass final : public NSViewComponentPeerWrapper<ObjCClass<NSW
         {
             if (auto* owner = getOwner (self))
             {
+                // A window that says where it zooms to
+                if (auto* resizable = dynamic_cast<ResizableWindow*> (&owner->getComponent()))
+                    if (const auto target = resizable->getZoomTarget())
+                        return flippedScreenRect (makeCGRect (owner->getFrameSize().addedTo (*target).toFloat()));
+
                 if (auto* constrainer = owner->getConstrainer())
                 {
                     if (auto* screen = [window screen])
