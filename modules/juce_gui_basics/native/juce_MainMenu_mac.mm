@@ -145,6 +145,10 @@ public:
         removeItemRecursive ([parentItem submenu]);
         [parentItem setSubmenu: menu];
 
+        // The bar shows the item's title, not its menu's: without this, a renamed menu keeps its
+        // old name in the bar
+        [parentItem setTitle: juceStringToNS (name)];
+
         [menu release];
     }
 
