@@ -216,6 +216,15 @@ public:
     */
     virtual std::optional<Rectangle<int>> getZoomTarget()   { return {}; }
 
+    /** On macOS, when the window is about to be zoomed: its green title-bar button, or Window > Zoom.
+
+        Called once for each zoom, unlike getZoomTarget(), which is also asked whenever macOS checks
+        whether the window is zoomed. Returns true if the window handles the zoom itself, e.g. by
+        changing its content and size, and macOS then doesn't zoom it. A window that changes what it
+        contains should do that after this returns, e.g. with MessageManager::callAsync().
+    */
+    virtual bool zoomRequested()                            { return false; }
+
     /** Returns true if the window has been placed in kiosk-mode.
         @see Desktop::setKioskComponent
     */

@@ -2942,8 +2942,15 @@ struct JuceNSWindowClass final : public NSViewComponentPeerWrapper<ObjCClass<NSW
         addMethod (@selector (windowShouldZoom:toFrame:), [] (id self, SEL, NSWindow*, NSRect)
         {
             if (auto* owner = getOwner (self))
+            {
+                // A window that zooms itself. Asked only here, which macOS calls once for each zoom
+                if (auto* resizable = dynamic_cast<ResizableWindow*> (&owner->getComponent()))
+                    if (resizable->zoomRequested())
+                        return NO;
+
                 if (owner->hasNativeTitleBar() && (owner->getStyleFlags() & ComponentPeer::windowIsResizable) == 0)
                     return NO;
+            }
 
             return YES;
         });
