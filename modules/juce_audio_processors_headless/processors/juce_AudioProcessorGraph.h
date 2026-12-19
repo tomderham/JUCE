@@ -577,6 +577,21 @@ public:
     /** What the last render sequence built, and what the audio thread last decided. */
     ParallelInfo getParallelInfo() const;
 
+    /** When a node was processed in the last block, and on which thread. */
+    struct NodeTiming
+    {
+        NodeID nodeID;
+        int64 startTicks = 0, endTicks = 0;     // see Time::getHighResolutionTicks()
+        Thread::ThreadID threadID = nullptr;    // the thread rendering the graph, or a worker
+    };
+
+    /** Copies when each node was processed in the last block to dest, at most maxNumTimings of them,
+        and returns how many, e.g. to find what made a block late. Nodes not processed since the
+        graph was last rebuilt are left out. Doesn't allocate or lock. Call from the thread that
+        calls processBlock(), between blocks.
+    */
+    int getLastBlockTimings (NodeTiming* dest, int maxNumTimings) const noexcept;
+
     //==============================================================================
     const String getName() const override;
     void prepareToPlay (double, int) override;

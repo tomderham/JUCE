@@ -979,7 +979,9 @@ private:
             const auto start = Time::getHighResolutionTicks();
             const auto active = processNode (c);
             lastActive = active;
-            const auto seconds = Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - start);
+            const auto end = Time::getHighResolutionTicks();
+            const auto seconds = Time::highResolutionTicksToSeconds (end - start);
+            lastTiming = { node->nodeID, start, end, Thread::getCurrentThreadId() };
 
             // The graph's sample rate, not the processor's, which the message thread sets again
             // on the graph's I/O nodes as it rebuilds
@@ -1028,6 +1030,9 @@ private:
         // processed in earnest then. Each block's tasks finish before the next block's plan is made
         float lastLoad = 0.0f;
         bool lastActive = true;
+
+        // When it last processed, and where (see AudioProcessorGraph::getLastBlockTimings())
+        AudioProcessorGraph::NodeTiming lastTiming;
 
         // Whether it processed in earnest: not suspended, bypassed or muted
         bool processNode (const Context& c)
@@ -1725,6 +1730,17 @@ public:
     {
         int numOps = 0, numTasks = 0, width = 0;
     };
+
+    int getTimings (AudioProcessorGraph::NodeTiming* dest, int maxNumTimings) const noexcept
+    {
+        int num = 0;
+
+        for (const auto& op : renderOps)
+            if (auto* nodeOp = op->asNodeOp(); nodeOp != nullptr && nodeOp->lastTiming.endTicks != 0 && num < maxNumTimings)
+                dest[num++] = nodeOp->lastTiming;
+
+        return num;
+    }
 
     PlanSize getPlanSize() const
     {
@@ -2503,6 +2519,13 @@ public:
         return size;
     }
 
+    int getTimings (AudioProcessorGraph::NodeTiming* dest, int maxNumTimings) const noexcept
+    {
+        int num = 0;
+        visitRenderSequence (*this, [&] (const auto& seq) { num = seq.getTimings (dest, maxNumTimings); });
+        return num;
+    }
+
     int getLatencySamples() const { return sequence.latencySamples; }
     PrepareSettings getSettings() const { return settings; }
 
@@ -2970,6 +2993,12 @@ public:
         }
     }
 
+    int getLastBlockTimings (NodeTiming* dest, int maxNumTimings) const noexcept
+    {
+        const auto* state = renderSequenceExchange.getAudioThreadState();
+        return state != nullptr ? state->getTimings (dest, maxNumTimings) : 0;
+    }
+
     ParallelInfo getParallelInfo() const
     {
         ParallelInfo info;
@@ -3028,6 +3057,7 @@ bool AudioProcessorGraph::removeIllegalConnections (UpdateKind updateKind)      
 void AudioProcessorGraph::rebuild()                                                                         { return pimpl->rebuild (UpdateKind::sync); }
 void AudioProcessorGraph::setParallelProcessing (AudioGraphWorkers* w, ParallelMode m)                      { pimpl->setParallelProcessing (w, m); }
 AudioProcessorGraph::ParallelInfo AudioProcessorGraph::getParallelInfo() const                              { return pimpl->getParallelInfo(); }
+int AudioProcessorGraph::getLastBlockTimings (NodeTiming* d, int n) const noexcept                          { return pimpl->getLastBlockTimings (d, n); }
 void AudioProcessorGraph::reset()                                                                           { return pimpl->reset(); }
 bool AudioProcessorGraph::canConnect (const Connection& c) const                                            { return pimpl->canConnect (c); }
 bool AudioProcessorGraph::isConnected (const Connection& c) const noexcept                                  { return pimpl->isConnected (c); }
