@@ -377,14 +377,17 @@ private:
                     continue;
                 }
 
-                // Nothing to take: spin a moment, for the tasks a join is about to free, or the
-                // next block, then sleep
+                // Nothing to take: spin a moment, for the tasks a join is about to free, then sleep.
+                // Not once the block is done: nothing comes until the next one, which wakes the
+                // workers it wants, and spinning at the end of every block costs a few percent of
+                // a core even when the graph is idle
                 const auto now = Time::getHighResolutionTicks();
 
                 if (spinStart == 0)
                     spinStart = now;
 
-                if (Time::highResolutionTicksToSeconds (now - spinStart) < spinSeconds)
+                if (owner.remaining.load (std::memory_order_acquire) != 0
+                    && Time::highResolutionTicksToSeconds (now - spinStart) < spinSeconds)
                 {
                     AudioGraphWorkersDetail::pause();
                     continue;

@@ -194,9 +194,9 @@ public:
         {
             float average = 0.0f;   // over about the last 300 ms
             float peak = 0.0f;      // the highest lately, falling over about a second
-            float busy = 0.0f;      // the highest while it's been processing in earnest, halving
-                                    // each minute: an instrument's load while it's played, even
-                                    // while it waits for notes
+            float busy = 0.0f;      // the highest average while it's been processing in earnest,
+                                    // halving each minute: an instrument's load while it's played,
+                                    // even while it waits for notes. Not one slow block's
         };
 
         /** The node's load, measured as it renders. Any thread. */
@@ -244,15 +244,19 @@ public:
             }
 
             const auto average = loadAverage.load (std::memory_order_relaxed);
-            loadAverage.store (average + averageFactor * (load - average), std::memory_order_relaxed);
+            const auto newAverage = average + averageFactor * (load - average);
+            loadAverage.store (newAverage, std::memory_order_relaxed);
             loadPeak.store (jmax (load, loadPeak.load (std::memory_order_relaxed) * peakDecay), std::memory_order_relaxed);
 
+            // The busy load holds the highest average, not the highest block: one slow block, e.g.
+            // the thread being held up or a page fault, would otherwise count a light plug-in as
+            // heavy for minutes, and keep a graph rendering in parallel that has no need to.
             // Compared and exchanged, so a hint given meanwhile (setBusyLoadHint()) isn't lost
             if (processedInEarnest)
             {
                 auto current = loadBusy.load (std::memory_order_relaxed);
 
-                while (! loadBusy.compare_exchange_weak (current, jmax (load, current * busyDecay), std::memory_order_relaxed)) {}
+                while (! loadBusy.compare_exchange_weak (current, jmax (newAverage, current * busyDecay), std::memory_order_relaxed)) {}
             }
         }
 
