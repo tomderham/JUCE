@@ -267,6 +267,13 @@ public:
     /** True if the window is being displayed on-screen. */
     virtual bool isShowing() const = 0;
 
+    /** True while the OS reports that none of the window can be seen: covered by other windows,
+        minimised, on another Space or on a display that's asleep. Cheap enough to call from a
+        timer, so that a component can stop working on what nobody sees. Only macOS reports it;
+        elsewhere it's always false. Its repaints meanwhile are held and drawn once it can be seen.
+    */
+    virtual bool isOccluded() const     { return false; }
+
     /** Enable/disable fullscreen mode for the window. */
     virtual void setFullScreen (bool shouldBeFullScreen) = 0;
 

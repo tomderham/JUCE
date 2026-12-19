@@ -467,6 +467,11 @@ public:
         return [window isMiniaturized];
     }
 
+    bool isOccluded() const override
+    {
+        return windowOccluded.load (std::memory_order_relaxed);
+    }
+
     bool isShowing() const override
     {
         return [window isVisible] && ! isMinimised();
