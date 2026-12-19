@@ -1094,6 +1094,9 @@ public:
     // passed a vblank, and only its own display's
     bool wantsVBlank (CGDirectDisplayID display) const noexcept
     {
+        if (windowOccluded.load (std::memory_order_relaxed))
+            return false;
+
         if (! repaintsPending.load (std::memory_order_relaxed) && ! hasVBlankListeners())
             return false;
 
@@ -1280,7 +1283,20 @@ public:
             windowObservers.emplace_back (view, dismissModalsSelector, NSWindowWillMiniaturizeNotification, currentWindow);
             windowObservers.emplace_back (view, becomeKeySelector, NSWindowDidBecomeKeyNotification, currentWindow);
             windowObservers.emplace_back (view, resignKeySelector, NSWindowDidResignKeyNotification, currentWindow);
+            windowObservers.emplace_back (view, occlusionChangedSelector, NSWindowDidChangeOcclusionStateNotification, currentWindow);
         }
+
+        occlusionChanged();
+    }
+
+    // Whether any of the window can be seen: not while it's covered, minimised, on another Space
+    // or on a display that's asleep. Its repaints are held meanwhile (see wantsVBlank()), and sent
+    // as it can be seen again
+    void occlusionChanged()
+    {
+        auto* currentWindow = [view window];
+        const auto visible = currentWindow == nil || ([currentWindow occlusionState] & NSWindowOcclusionStateVisible) != 0;
+        windowOccluded.store (! visible, std::memory_order_relaxed);
     }
 
     void dismissModals()
@@ -1788,6 +1804,7 @@ public:
     // display the window was last seen on, 0 for not known, which takes every display's vblank
     std::atomic<bool> repaintsPending { false };
     std::atomic<CGDirectDisplayID> peerDisplay { 0 };
+    std::atomic<bool> windowOccluded { false };
     NSScreen* lastScreen = nil;   // the message thread's, not retained: only compared
     uint32 lastRepaintTime;
 
@@ -1803,6 +1820,7 @@ public:
     static inline const auto asyncMouseDownSelector = @selector (asyncMouseDown:);
     static inline const auto asyncMouseUpSelector   = @selector (asyncMouseUp:);
     static inline const auto becomeKeySelector      = @selector (becomeKey:);
+    static inline const auto occlusionChangedSelector = @selector (occlusionChanged:);
     static inline const auto resignKeySelector      = @selector (resignKey:);
     JUCE_END_IGNORE_WARNINGS_GCC_LIKE
 
@@ -2254,6 +2272,7 @@ struct JuceNSViewClass final : public NSViewComponentPeerWrapper<ObjCClass<NSVie
         addMethod (NSViewComponentPeer::dismissModalsSelector,  [] (id self, SEL)                    { callOnOwner (self, &NSViewComponentPeer::dismissModals); });
         addMethod (NSViewComponentPeer::frameChangedSelector,   [] (id self, SEL, NSNotification*)   { callOnOwner (self, &NSViewComponentPeer::redirectMovedOrResized); });
         addMethod (NSViewComponentPeer::becomeKeySelector,      [] (id self, SEL)                    { callOnOwner (self, &NSViewComponentPeer::becomeKey); });
+        addMethod (NSViewComponentPeer::occlusionChangedSelector, [] (id self, SEL, NSNotification*) { callOnOwner (self, &NSViewComponentPeer::occlusionChanged); });
         addMethod (NSViewComponentPeer::resignKeySelector,      [] (id self, SEL)                    { callOnOwner (self, &NSViewComponentPeer::resignKey); });
 
         addMethod (@selector (paste:),                          [] (id self, SEL, NSObject* s)       { callOnOwner (self, &NSViewComponentPeer::redirectPaste,            s);  });
