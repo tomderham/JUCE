@@ -1087,11 +1087,37 @@ public:
         // As a workaround for this, we use a RectangleList to do our own coalescing of regions before
         // asynchronously asking the OS to repaint them.
         deferredRepaints.add (area.toFloat());
+        repaintsPending.store (true, std::memory_order_relaxed);
+    }
+
+    // Read on the display link's thread: only a peer with repaints to send, or listeners, is
+    // passed a vblank, and only its own display's
+    bool wantsVBlank (CGDirectDisplayID display) const noexcept
+    {
+        if (! repaintsPending.load (std::memory_order_relaxed) && ! hasVBlankListeners())
+            return false;
+
+        const auto known = peerDisplay.load (std::memory_order_relaxed);
+        return known == 0 || known == display;
     }
 
     static bool shouldThrottleRepaint()
     {
         return areAnyWindowsInLiveResize();
+    }
+
+    // The window's display, asked of its screen only when the screen changes: reading a screen's
+    // number from its description is slow enough to matter at every vblank
+    CGDirectDisplayID updatePeerDisplay (NSScreen* screen)
+    {
+        if (screen != lastScreen || peerDisplay.load (std::memory_order_relaxed) == 0)
+        {
+            lastScreen = screen;
+            peerDisplay.store (screen != nil ? ScopedDisplayLink::getDisplayIdForScreen (screen) : 0,
+                               std::memory_order_relaxed);
+        }
+
+        return peerDisplay.load (std::memory_order_relaxed);
     }
 
     void onVBlank (double timestampSec)
@@ -1757,6 +1783,12 @@ public:
 
     Rectangle<float> lastSizeBeforeZoom;
     RectangleList<float> deferredRepaints;
+
+    // For the display links' threads (see wantsVBlank()): whether deferredRepaints has any, and the
+    // display the window was last seen on, 0 for not known, which takes every display's vblank
+    std::atomic<bool> repaintsPending { false };
+    std::atomic<CGDirectDisplayID> peerDisplay { 0 };
+    NSScreen* lastScreen = nil;   // the message thread's, not retained: only compared
     uint32 lastRepaintTime;
 
     std::optional<KeyEventAttributes> lastSeenKeyEvent;
@@ -1794,6 +1826,11 @@ private:
 
         void markUpdated (const CGDirectDisplayID x, double timestampSec)
         {
+            // Nothing to send, or another display's: not posted to the message thread at all,
+            // which otherwise takes every display's vblank for every window, idle or not
+            if (! owner.wantsVBlank (x))
+                return;
+
             {
                 const std::scoped_lock lock { mutex };
 
@@ -1822,9 +1859,11 @@ private:
             {
                 if (auto* peerView = owner.view)
                     if (auto* peerWindow = [peerView window])
-                        if (event.display == ScopedDisplayLink::getDisplayIdForScreen ([peerWindow screen]))
+                        if (event.display == owner.updatePeerDisplay ([peerWindow screen]))
                             owner.onVBlank (event.timeSec);
             }
+
+            owner.repaintsPending.store (! owner.deferredRepaints.isEmpty(), std::memory_order_relaxed);
         }
 
         struct VBlankEvent
@@ -1848,6 +1887,9 @@ private:
     {
         sharedDisplayLinks->registerFactory ([this] (CGDirectDisplayID display)
         {
+            // The displays have changed: which the window is on is found out again
+            peerDisplay.store (0, std::memory_order_relaxed);
+
             return [this, display] (double timestampSec)
                    {
                        asyncRepainter.markUpdated (display, timestampSec);
@@ -2035,6 +2077,7 @@ private:
                                                              [this] (auto&&... args) { drawRectWithContext (args...); },
                                                              std::move (deferredRepaints),
                                                              [view inLiveResize]);
+        repaintsPending.store (! deferredRepaints.isEmpty(), std::memory_order_relaxed);
        #endif
     }
 

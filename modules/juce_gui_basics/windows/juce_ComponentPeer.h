@@ -545,10 +545,22 @@ public:
     };
 
     /** Adds a VBlankListener. */
-    void addVBlankListener (VBlankListener* listenerToAdd)       { vBlankListeners.add (listenerToAdd); }
+    void addVBlankListener (VBlankListener* listenerToAdd)
+    {
+        vBlankListeners.add (listenerToAdd);
+        anyVBlankListeners.store (! vBlankListeners.isEmpty(), std::memory_order_relaxed);
+    }
 
     /** Removes a VBlankListener. */
-    void removeVBlankListener (VBlankListener* listenerToRemove) { vBlankListeners.remove (listenerToRemove); }
+    void removeVBlankListener (VBlankListener* listenerToRemove)
+    {
+        vBlankListeners.remove (listenerToRemove);
+        anyVBlankListeners.store (! vBlankListeners.isEmpty(), std::memory_order_relaxed);
+    }
+
+    /** @internal Whether any listener wants every vblank. Safe to read from any thread, e.g. a
+        display link's, which can then skip a peer that has nothing to do on this one. */
+    bool hasVBlankListeners() const noexcept    { return anyVBlankListeners.load (std::memory_order_relaxed); }
 
     //==============================================================================
     /** On Windows and Linux this will return the OS scaling factor currently being applied
@@ -687,6 +699,7 @@ protected:
     static std::function<ModifierKeys()> getNativeRealtimeModifiers;
     ListenerList<ScaleFactorListener> scaleFactorListeners;
     ListenerList<VBlankListener> vBlankListeners;
+    std::atomic<bool> anyVBlankListeners { false };
     Style style = Style::automatic;
 
 private:
