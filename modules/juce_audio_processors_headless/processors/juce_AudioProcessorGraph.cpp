@@ -1204,7 +1204,8 @@ private:
                    int totalNumChans,
                    int midiBufferIndex)
             : NodeOp (n, audioChannelsUsed, totalNumChans, midiBufferIndex),
-              bypassMix (n->isBypassedByGraph() ? 1.0f : 0.0f)
+              bypassMix (n->isBypassedByGraph() ? 1.0f : 0.0f),
+              tapSampleRate (n->getProcessor()->getSampleRate())
         {
             // Room to crossfade a block as large as the processor was prepared for
             const auto blockSize = this->processor.getBlockSize();
@@ -1229,6 +1230,22 @@ private:
         {
             const ScopedLock lock { this->processor.getCallbackLock() };
 
+            // Under the lock, which Node::setTap() takes, so a tap taken away isn't called again.
+            // Not while muted, when what it's given is silence and what it puts out isn't heard
+            auto* tap = this->node->isOutputMuted() ? nullptr : this->node->getTap();
+            const auto numChannels = audio.getNumChannels();
+
+            if (tap != nullptr)
+                tap->nodeInput (audio, jmin (numChannels, this->processor.getTotalNumInputChannels()), tapSampleRate);
+
+            processLocked (bypass, audio, midi);
+
+            if (tap != nullptr)
+                tap->nodeOutput (audio, jmin (numChannels, this->processor.getTotalNumOutputChannels()), tapSampleRate);
+        }
+
+        void processLocked (bool bypass, AudioBuffer<FloatType>& audio, MidiBuffer& midi)
+        {
             const auto target = bypass ? 1.0f : 0.0f;
             const auto numSamples = audio.getNumSamples();
             const auto numChannels = audio.getNumChannels();
@@ -1352,6 +1369,10 @@ private:
         static constexpr double bypassFadeSeconds = 0.015;
         AudioBuffer<FloatType> dryBuffer;
         float bypassMix = 0.0f, bypassFadeStep = 0.0f;
+
+        // What it was prepared at. The ops are built again whenever the graph is prepared, so a
+        // tap is told of a new rate from the first block played at it
+        const double tapSampleRate;
     };
 
     struct MidiInOp final : public NodeOp
@@ -3041,6 +3062,15 @@ bool AudioProcessorGraph::acceptsMidi() const                       { return tru
 bool AudioProcessorGraph::producesMidi() const                      { return true; }
 void AudioProcessorGraph::getStateInformation (MemoryBlock&)        {}
 void AudioProcessorGraph::setStateInformation (const void*, int)    {}
+
+void AudioProcessorGraph::Node::setTap (NodeTap* newTap)
+{
+    tap.store (newTap, std::memory_order_release);
+
+    // The node reads its tap under this lock as it processes (see ProcessOp), so once it's
+    // taken, a block that read the previous tap has finished with it
+    const ScopedLock lock { processor->getCallbackLock() };
+}
 
 void AudioProcessorGraph::processBlock (AudioBuffer<float>&  audio, MidiBuffer& midi)                       { return pimpl->processBlock (audio, midi, getPlayHead()); }
 void AudioProcessorGraph::processBlock (AudioBuffer<double>& audio, MidiBuffer& midi)                       { return pimpl->processBlock (audio, midi, getPlayHead()); }

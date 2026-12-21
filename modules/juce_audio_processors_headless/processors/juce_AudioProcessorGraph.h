@@ -105,6 +105,33 @@ public:
     };
 
     //==============================================================================
+    /** Sees a node's audio as the graph processes it, e.g. to show its spectrum. Set with
+        Node::setTap().
+
+        Called on whichever thread renders the node, under its processor's callback lock, so it
+        must not block or allocate. It's called only while the node processes in earnest: not
+        while it's suspended, nor while its output is muted. The input is called before the node
+        processes, with the buffer's first numChannels channels as its inputs; the output after it
+        has, and after any bypass crossfade, with its first numChannels as its outputs.
+
+        The sample rate is the one the node is playing at, given with each block so a tap never
+        mixes samples from before and after the graph is prepared at another rate.
+
+        A graph that processes in double precision, as AudioProcessorPlayer can have it do, passes
+        double buffers, for nodes in single precision too. A tap has to take both: one that only
+        took float would be silent in such a graph.
+    */
+    struct JUCE_API  NodeTap
+    {
+        virtual ~NodeTap() = default;
+
+        virtual void nodeInput  (const AudioBuffer<float>&,  int numChannels, double sampleRate) noexcept = 0;
+        virtual void nodeOutput (const AudioBuffer<float>&,  int numChannels, double sampleRate) noexcept = 0;
+        virtual void nodeInput  (const AudioBuffer<double>&, int numChannels, double sampleRate) noexcept = 0;
+        virtual void nodeOutput (const AudioBuffer<double>&, int numChannels, double sampleRate) noexcept = 0;
+    };
+
+    //==============================================================================
     /** Represents one of the nodes, or processors, in an AudioProcessorGraph.
 
         To create a node, call AudioProcessorGraph::addNode().
@@ -185,6 +212,16 @@ public:
         */
         void setOutputMuted (bool shouldBeMuted) noexcept   { outputMuted = shouldBeMuted; }
         bool isOutputMuted() const noexcept                 { return outputMuted; }
+
+        /** Gives the node a tap that sees its audio as it's processed (see NodeTap), or takes it
+            away with nullptr. The node doesn't own it. Kept when the graph is rebuilt.
+
+            Not from a thread that renders the graph: it waits for the node to finish any block
+            it's processing, so once it returns the previous tap won't be called again and can
+            be deleted.
+        */
+        void setTap (NodeTap* newTap);
+        NodeTap* getTap() const noexcept                    { return tap.load (std::memory_order_acquire); }
 
         //==============================================================================
         /** How long the node takes to process, as a fraction of the block's duration: 1.0 takes
@@ -275,6 +312,7 @@ public:
         std::unique_ptr<AudioProcessor> processor;
         std::atomic<bool> bypassed { false }, outputMuted { false }, hostBypass { false }, renderingThreadOnly { false };
         std::atomic<float> loadAverage { 0.0f }, loadPeak { 0.0f }, loadBusy { 0.0f };
+        std::atomic<NodeTap*> tap { nullptr };
 
         // The thread processing the node's
         double lastBlockSeconds = 0.0;
