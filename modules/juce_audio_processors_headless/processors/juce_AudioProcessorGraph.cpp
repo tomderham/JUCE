@@ -1433,8 +1433,14 @@ private:
             if (bypass)
                 return;
 
-            for (int i = jmin (g.audioIn.getNumChannels(), audio.getNumChannels()); --i >= 0;)
+            const auto numAvailable = jmin (g.audioIn.getNumChannels(), audio.getNumChannels());
+
+            for (int i = numAvailable; --i >= 0;)
                 audio.copyFrom (i, 0, g.audioIn, i, 0, audio.getNumSamples());
+
+            // Channels the graph has but wasn't given: silent, not what the buffers were last used for
+            for (int i = numAvailable; i < audio.getNumChannels(); ++i)
+                audio.clear (i, 0, audio.getNumSamples());
         }
     };
 
