@@ -286,6 +286,20 @@ public:
         return result;
     }
 
+    /*  Those to render: without the inputs of nodes that have them left out (see Node::setInputsLeftOut()) */
+    Connections getRendered (const Nodes& n) const
+    {
+        auto result = *this;
+
+        for (auto iter = result.sourcesForDestination.begin(); iter != result.sourcesForDestination.end();)
+        {
+            const auto node = n.getNodeForId (iter->first.nodeID);
+            iter = node != nullptr && node->areInputsLeftOut() ? result.sourcesForDestination.erase (iter) : std::next (iter);
+        }
+
+        return result;
+    }
+
     bool isAnInputTo (NodeID source, NodeID dest) const
     {
         return getConnectedRecursive (source, dest, {}).found;
@@ -2978,11 +2992,12 @@ private:
             for (const auto node : nodes.getNodes())
                 setParentGraph (node->getProcessor());
 
-            const RenderSequenceSignature newSignature (*newSettings, nodes, connections);
+            const auto rendered = connections.getRendered (nodes);
+            const RenderSequenceSignature newSignature (*newSettings, nodes, rendered);
 
             if (std::exchange (lastBuiltSequence, newSignature) != newSignature)
             {
-                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, connections, buildForParallel);
+                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, rendered, buildForParallel);
                 owner->setLatencySamples (sequence->getLatencySamples());
 
                 const auto size = sequence->getPlanSize();

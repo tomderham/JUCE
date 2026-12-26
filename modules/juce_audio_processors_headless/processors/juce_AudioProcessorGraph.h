@@ -264,6 +264,15 @@ public:
         void setRunsOnRenderingThread (bool shouldRunOnRenderingThread) noexcept   { renderingThreadOnly = shouldRunOnRenderingThread; }
         bool runsOnRenderingThread() const noexcept                                 { return renderingThreadOnly; }
 
+        /** Renders the graph as if nothing were connected to the node's inputs, though they stay
+            connected, for a node that uses its connections for something else, e.g. to say which
+            nodes it measures. Its outputs can then be connected back to them in a loop without the
+            loop being broken somewhere else, which silences the connection it's broken at. Takes
+            effect when the graph is next rebuilt.
+        */
+        void setInputsLeftOut (bool shouldBeLeftOut) noexcept   { inputsLeftOut = shouldBeLeftOut; }
+        bool areInputsLeftOut() const noexcept                  { return inputsLeftOut; }
+
         /** @internal
 
             The graph, after processing the node: its load this block, the block's duration, and
@@ -310,7 +319,7 @@ public:
     private:
         //==============================================================================
         std::unique_ptr<AudioProcessor> processor;
-        std::atomic<bool> bypassed { false }, outputMuted { false }, hostBypass { false }, renderingThreadOnly { false };
+        std::atomic<bool> bypassed { false }, outputMuted { false }, hostBypass { false }, renderingThreadOnly { false }, inputsLeftOut { false };
         std::atomic<float> loadAverage { 0.0f }, loadPeak { 0.0f }, loadBusy { 0.0f };
         std::atomic<NodeTap*> tap { nullptr };
 
