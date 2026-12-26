@@ -719,6 +719,7 @@ public:
                 if (auto* procID = nextProcID.get())
                 {
                     const ScopedUnlock su (lock);
+                    self.useOnlyActiveDirections (procID);
 
                     if (self.OK (AudioDeviceStart (dID, procID)))
                         return std::move (nextProcID);
@@ -731,6 +732,41 @@ public:
         playing = scopedProcID.get() != nullptr && callback != nullptr;
 
         return scopedProcID.get() != nullptr;
+    }
+
+    // Without this, an IOProc runs all of a device's streams, both ways, so an app that only plays
+    // counts as recording too: macOS then won't switch AirPods to another device by itself, for one.
+    // Not every device offers it, in which case nothing changes.
+    void useOnlyActiveDirections (AudioDeviceIOProcID procID) const
+    {
+        const auto numIns  = getChannels (inStream);
+        const auto numOuts = getChannels (outStream);
+
+        if ((numIns == 0) == (numOuts == 0))
+            return;
+
+        const AudioObjectPropertyAddress address { kAudioDevicePropertyIOProcStreamUsage,
+                                                   numIns == 0 ? kAudioObjectPropertyScopeInput
+                                                               : kAudioObjectPropertyScopeOutput,
+                                                   juceAudioObjectPropertyElementMain };
+        UInt32 size = 0;
+
+        if (! AudioObjectHasProperty (deviceID, &address)
+            || AudioObjectGetPropertyDataSize (deviceID, &address, 0, nullptr, &size) != noErr
+            || size < sizeof (AudioHardwareIOProcStreamUsage))
+            return;
+
+        HeapBlock<char> storage (size, true);
+        auto* usage = unalignedPointerCast<AudioHardwareIOProcStreamUsage*> (storage.get());
+        usage->mIOProc = reinterpret_cast<void*> (procID);
+
+        if (AudioObjectGetPropertyData (deviceID, &address, 0, nullptr, &size, usage) != noErr)
+            return;
+
+        for (UInt32 i = 0; i < usage->mNumberStreams; ++i)
+            usage->mStreamIsOn[i] = 0;
+
+        OK (AudioObjectSetPropertyData (deviceID, &address, 0, nullptr, size, usage));
     }
 
     AudioIODeviceCallback* stop (bool leaveInterruptRunning)
