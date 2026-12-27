@@ -1973,6 +1973,7 @@ struct SequenceAndLatency
 
     RenderSequenceVariant sequence;
     int latencySamples = 0;
+    int livePathLatencySamples = 0;     // the same if there are no live paths
 };
 
 //==============================================================================
@@ -1990,17 +1991,17 @@ public:
     // whole block, as rendering in parallel needs: a buffer freed by one branch and taken by
     // another would make the second wait for the first
     template <typename FloatType>
-    static SequenceAndLatency build (const Nodes& n, const Connections& c, bool reuseBuffers)
+    static SequenceAndLatency build (const Nodes& n, const Connections& c, bool reuseBuffers, bool livePathsFirst)
     {
         GraphRenderSequence<FloatType> sequence;
-        const RenderSequenceBuilder builder (n, c, sequence, reuseBuffers);
-        return { std::move (sequence), builder.totalLatency };
+        const RenderSequenceBuilder builder (n, c, sequence, reuseBuffers, livePathsFirst);
+        return { std::move (sequence), builder.totalLatency, builder.livePathLatency.value_or (builder.totalLatency) };
     }
 
 private:
     //==============================================================================
     const Array<Node*> orderedNodes;
-    const bool reuseBuffers;
+    const bool reuseBuffers, livePathsFirst;
 
     struct AssignedBuffer
     {
@@ -2026,22 +2027,104 @@ private:
 
     enum { readOnlyEmptyBufferIndex = 0 };
 
-    std::unordered_map<uint32, int> delays;
-    int totalLatency = 0;
+    // How late what comes out of a node is: at most, and what's live in it, if anything is (see
+    // AudioProcessorGraph::setLivePathsFirst()). They differ once a live path has met a later one
+    // that it didn't wait for
+    struct NodeDelay
+    {
+        int total = 0;
+        std::optional<int> live;
+    };
 
-    int getNodeDelay (NodeID nodeID) const noexcept
+    std::unordered_map<uint32, NodeDelay> delays;
+    int totalLatency = 0;
+    std::optional<int> livePathLatency;
+
+    NodeDelay getNodeDelay (NodeID nodeID) const noexcept
     {
         const auto iter = delays.find (nodeID.uid);
-        return iter != delays.end() ? iter->second : 0;
+        return iter != delays.end() ? iter->second : NodeDelay{};
     }
 
-    int getInputLatencyForNode (const Connections& c, NodeID nodeID) const
+    // How late a node's inputs are once they're lined up, and how much each is delayed for that
+    struct InputAlignment
+    {
+        NodeDelay lined;
+
+        int getDelayFor (const NodeDelay& source) const noexcept
+        {
+            return source.live.has_value() ? *lined.live - *source.live : lined.total - source.total;
+        }
+    };
+
+    InputAlignment getInputAlignment (const Connections& c, NodeID nodeID) const
     {
         const auto sources = c.getSourceNodesForDestination (nodeID);
-        return std::accumulate (sources.cbegin(), sources.cend(), 0, [this] (auto acc, auto source)
+        InputAlignment result;
+
+        // Live ones with each other
+        for (const auto& source : sources)
+            if (const auto live = getNodeDelay (source).live)
+                result.lined.live = jmax (result.lined.live.value_or (0), *live);
+
+        // Then the rest with those, and with whatever else is in them, and each other
+        for (const auto& source : sources)
         {
-            return jmax (acc, this->getNodeDelay (source));
-        });
+            const auto delay = getNodeDelay (source);
+            result.lined.total = jmax (result.lined.total,
+                                       delay.total + (delay.live.has_value() ? result.getDelayFor (delay) : 0));
+        }
+
+        return result;
+    }
+
+    static bool isSidechain (const AudioProcessor& processor, int inputChannel)
+    {
+        int busIndex = 0;
+        processor.getOffsetInBusBufferForAbsoluteChannelIndex (true, inputChannel, busIndex);
+
+        // By its name, as other inputs past the first can be ones the node passes on, e.g. a mixer's
+        const auto* bus = busIndex > 0 ? processor.getBus (true, busIndex) : nullptr;
+        return bus != nullptr && bus->getName().removeCharacters (" -_").containsIgnoreCase ("sidechain");
+    }
+
+    bool isOnLivePath (const Connections& c, const Node& node) const
+    {
+        if (! livePathsFirst)
+            return false;
+
+        using IO = AudioProcessorGraph::AudioGraphIOProcessor;
+        if (node.isLiveSource())
+            return true;
+
+        const auto& processor = *node.getProcessor();
+
+        if (const auto* io = dynamic_cast<const IO*> (&processor))
+            if (io->getType() == IO::audioInputNode || io->getType() == IO::midiInputNode)
+                return true;
+
+        const auto hasLiveSource = [&] (const auto& sources)
+        {
+            return std::any_of (sources.begin(), sources.end(), [&] (const auto& s) { return getNodeDelay (s.nodeID).live.has_value(); });
+        };
+
+        bool hasAudioSource = false;
+
+        for (int ch = 0; ch < processor.getTotalNumInputChannels(); ++ch)
+        {
+            const auto sources = c.getSourcesForDestination ({ node.nodeID, ch });
+
+            if (sources.empty() || isSidechain (processor, ch))
+                continue;
+
+            if (hasLiveSource (sources))
+                return true;
+
+            hasAudioSource = true;
+        }
+
+        // MIDI plays an instrument, but only controls what sound goes through
+        return ! hasAudioSource && hasLiveSource (c.getSourcesForDestination ({ node.nodeID, midiChannelIndex }));
     }
 
     //==============================================================================
@@ -2104,7 +2187,7 @@ private:
                                         Node& node,
                                         const int inputChan,
                                         const int ourRenderingIndex,
-                                        const int maxLatency)
+                                        const InputAlignment& alignment)
     {
         auto& processor = *node.getProcessor();
         auto numOuts = processor.getTotalNumOutputChannels();
@@ -2145,8 +2228,8 @@ private:
                 return bufIndex;
             }
 
-            const auto nodeDelay = getNodeDelay (src.nodeID);
-            const auto needsDelay = nodeDelay < maxLatency;
+            const auto delayNeeded = alignment.getDelayFor (getNodeDelay (src.nodeID));
+            const auto needsDelay = delayNeeded > 0;
 
             if ((inputChan < numOuts || needsDelay)
                 && isBufferNeededLater (reversed, ourRenderingIndex, inputChan, src))
@@ -2164,7 +2247,7 @@ private:
             }
 
             if (needsDelay)
-                sequence.addDelayChannelOp (bufIndex, maxLatency - nodeDelay);
+                sequence.addDelayChannelOp (bufIndex, delayNeeded);
 
             return bufIndex;
         }
@@ -2185,10 +2268,10 @@ private:
                     reusableInputIndex = i;
                     bufIndex = sourceBufIndex;
 
-                    auto nodeDelay = getNodeDelay (src.nodeID);
+                    const auto delayNeeded = alignment.getDelayFor (getNodeDelay (src.nodeID));
 
-                    if (nodeDelay < maxLatency)
-                        sequence.addDelayChannelOp (bufIndex, maxLatency - nodeDelay);
+                    if (delayNeeded > 0)
+                        sequence.addDelayChannelOp (bufIndex, delayNeeded);
 
                     break;
                 }
@@ -2213,10 +2296,10 @@ private:
                 sequence.addCopyChannelOp (srcIndex, bufIndex);
 
             reusableInputIndex = 0;
-            auto nodeDelay = getNodeDelay (sources.begin()->nodeID);
+            const auto delayNeeded = alignment.getDelayFor (getNodeDelay (sources.begin()->nodeID));
 
-            if (nodeDelay < maxLatency)
-                sequence.addDelayChannelOp (bufIndex, maxLatency - nodeDelay);
+            if (delayNeeded > 0)
+                sequence.addDelayChannelOp (bufIndex, delayNeeded);
         }
 
         {
@@ -2229,19 +2312,19 @@ private:
 
                     if (srcIndex >= 0)
                     {
-                        auto nodeDelay = getNodeDelay (src.nodeID);
+                        const auto delayNeeded = alignment.getDelayFor (getNodeDelay (src.nodeID));
 
-                        if (nodeDelay < maxLatency)
+                        if (delayNeeded > 0)
                         {
                             if (! isBufferNeededLater (reversed, ourRenderingIndex, inputChan, src))
                             {
-                                sequence.addDelayChannelOp (srcIndex, maxLatency - nodeDelay);
+                                sequence.addDelayChannelOp (srcIndex, delayNeeded);
                             }
                             else // buffer is reused elsewhere, can't be delayed
                             {
                                 auto bufferToDelay = getFreeBuffer (audioBuffers);
                                 sequence.addCopyChannelOp (srcIndex, bufferToDelay);
-                                sequence.addDelayChannelOp (bufferToDelay, maxLatency - nodeDelay);
+                                sequence.addDelayChannelOp (bufferToDelay, delayNeeded);
                                 srcIndex = bufferToDelay;
                             }
                         }
@@ -2379,7 +2462,7 @@ private:
         auto totalChans = jmax (numIns, numOuts);
 
         Array<int> audioChannelsToUse;
-        const auto maxInputLatency = getInputLatencyForNode (c, node.nodeID);
+        const auto alignment = getInputAlignment (c, node.nodeID);
 
         for (int inputChan = 0; inputChan < numIns; ++inputChan)
         {
@@ -2390,7 +2473,7 @@ private:
                                                          node,
                                                          inputChan,
                                                          ourRenderingIndex,
-                                                         maxInputLatency);
+                                                         alignment);
             jassert (index >= 0);
 
             audioChannelsToUse.add (index);
@@ -2413,11 +2496,27 @@ private:
         if (processor.producesMidi())
             midiBuffers.getReference (midiBufferToUse).channel = { node.nodeID, midiChannelIndex };
 
-        const auto thisNodeLatency = maxInputLatency + processor.getLatencySamples();
-        delays[node.nodeID.uid] = thisNodeLatency;
+        const auto latency = processor.getLatencySamples();
+        const auto isLive = isOnLivePath (c, node);
+        node.setOnLivePath (isLive);
+
+        NodeDelay delay;
+        delay.total = alignment.lined.total + latency;
+
+        if (livePathsFirst && node.doLivePathsWait())
+            delay.live = delay.total;
+        else if (isLive)
+            delay.live = alignment.lined.live.value_or (0) + latency;
+
+        delays[node.nodeID.uid] = delay;
 
         if (numOuts == 0)
-            totalLatency = jmax (totalLatency, thisNodeLatency);
+        {
+            totalLatency = jmax (totalLatency, delay.total);
+
+            if (delay.live.has_value())
+                livePathLatency = jmax (livePathLatency.value_or (0), *delay.live);
+        }
 
         sequence.addProcessOp (node, audioChannelsToUse, totalChans, midiBufferToUse);
     }
@@ -2501,8 +2600,8 @@ private:
     }
 
     template <typename RenderSequence>
-    RenderSequenceBuilder (const Nodes& n, const Connections& c, RenderSequence& sequence, bool reuse)
-        : orderedNodes (createOrderedNodeList (n, c)), reuseBuffers (reuse)
+    RenderSequenceBuilder (const Nodes& n, const Connections& c, RenderSequence& sequence, bool reuse, bool liveFirst)
+        : orderedNodes (createOrderedNodeList (n, c)), reuseBuffers (reuse), livePathsFirst (liveFirst)
     {
         audioBuffers.add (AssignedBuffer::createReadOnlyEmpty()); // first buffer is read-only zeros
         midiBuffers .add (AssignedBuffer::createReadOnlyEmpty());
@@ -2538,8 +2637,8 @@ public:
     using AudioGraphIOProcessor = AudioProcessorGraph::AudioGraphIOProcessor;
 
     // With parallel, ready to render on workers too (see AudioProcessorGraph::setParallelProcessing())
-    RenderSequence (const PrepareSettings s, const Nodes& n, const Connections& c, bool parallel)
-        : RenderSequence (s, parallel, n, c)
+    RenderSequence (const PrepareSettings s, const Nodes& n, const Connections& c, bool parallel, bool livePathsFirst)
+        : RenderSequence (s, parallel, livePathsFirst, n, c)
     {
     }
 
@@ -2568,6 +2667,7 @@ public:
     }
 
     int getLatencySamples() const { return sequence.latencySamples; }
+    int getLivePathLatencySamples() const { return sequence.livePathLatencySamples; }
     PrepareSettings getSettings() const { return settings; }
 
 private:
@@ -2579,11 +2679,11 @@ private:
         jassertfalse;
     }
 
-    RenderSequence (const PrepareSettings s, bool parallel, const Nodes& n, const Connections& c)
+    RenderSequence (const PrepareSettings s, bool parallel, bool livePathsFirst, const Nodes& n, const Connections& c)
         : RenderSequence (s,
                           s.precision == AudioProcessor::ProcessingPrecision::singlePrecision
-                              ? RenderSequenceBuilder::build<float>  (n, c, ! parallel)
-                              : RenderSequenceBuilder::build<double> (n, c, ! parallel),
+                              ? RenderSequenceBuilder::build<float>  (n, c, ! parallel, livePathsFirst)
+                              : RenderSequenceBuilder::build<double> (n, c, ! parallel, livePathsFirst),
                           parallel)
     {
     }
@@ -2614,11 +2714,12 @@ private:
 */
 class NodeAttributes
 {
-    auto tie() const { return std::tie (layout, latencySamples); }
+    auto tie() const { return std::tie (layout, latencySamples, livePathsWait, liveSource); }
 
 public:
     AudioProcessor::BusesLayout layout;
     int latencySamples = 0;
+    bool livePathsWait = false, liveSource = false;
 
     bool operator== (const NodeAttributes& other) const { return tie() == other.tie(); }
     bool operator!= (const NodeAttributes& other) const { return tie() != other.tie(); }
@@ -2653,7 +2754,9 @@ private:
             auto* proc = node->getProcessor();
             result.emplace (node->nodeID,
                             NodeAttributes { proc->getBusesLayout(),
-                                             proc->getLatencySamples() });
+                                             proc->getLatencySamples(),
+                                             node->doLivePathsWait(),
+                                             node->isLiveSource() });
         }
 
         return result;
@@ -3003,8 +3106,16 @@ private:
 
             if (std::exchange (lastBuiltSequence, newSignature) != newSignature)
             {
-                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, rendered, buildForParallel);
+                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, rendered, buildForParallel, livePathsFirst);
+
+                // Told either way, as setLatencySamples() says so only if the longest changed
+                const auto newLive = sequence->getLivePathLatencySamples();
+                const auto onlyLiveChanged = std::exchange (livePathLatency, newLive) != newLive
+                                             && owner->getLatencySamples() == sequence->getLatencySamples();
                 owner->setLatencySamples (sequence->getLatencySamples());
+
+                if (onlyLiveChanged)
+                    owner->updateHostDisplay (AudioProcessorListener::ChangeDetails().withLatencyChanged (true));
 
                 const auto size = sequence->getPlanSize();
                 builtOps = size.numOps;
@@ -3035,6 +3146,17 @@ public:
         }
     }
 
+    void setLivePathsFirst (bool shouldPutLivePathsFirst)
+    {
+        if (std::exchange (livePathsFirst, shouldPutLivePathsFirst) != shouldPutLivePathsFirst)
+        {
+            lastBuiltSequence.reset();
+            rebuild (RebuildKind::syncIfMainThread);
+        }
+    }
+
+    int getLivePathLatencySamples() const noexcept    { return livePathLatency; }
+
     int getLastBlockTimings (NodeTiming* dest, int maxNumTimings) const noexcept
     {
         const auto* state = renderSequenceExchange.getAudioThreadState();
@@ -3061,6 +3183,8 @@ private:
     GraphParallelState parallelState;
     bool buildForParallel = false;                  // the message thread's
     int builtOps = 0, builtTasks = 0, builtWidth = 0;
+    bool livePathsFirst = false;
+    int livePathLatency = 0;
 
     AudioProcessorGraph* owner = nullptr;
     Nodes nodes;
@@ -3107,6 +3231,8 @@ void AudioProcessorGraph::releaseResources()                                    
 bool AudioProcessorGraph::removeIllegalConnections (UpdateKind updateKind)                                  { return pimpl->removeIllegalConnections (updateKind); }
 void AudioProcessorGraph::rebuild()                                                                         { return pimpl->rebuild (UpdateKind::sync); }
 void AudioProcessorGraph::setParallelProcessing (AudioGraphWorkers* w, ParallelMode m)                      { pimpl->setParallelProcessing (w, m); }
+void AudioProcessorGraph::setLivePathsFirst (bool first)                                                    { pimpl->setLivePathsFirst (first); }
+int AudioProcessorGraph::getLivePathLatencySamples() const                                                  { return pimpl->getLivePathLatencySamples(); }
 AudioProcessorGraph::ParallelInfo AudioProcessorGraph::getParallelInfo() const                              { return pimpl->getParallelInfo(); }
 int AudioProcessorGraph::getLastBlockTimings (NodeTiming* d, int n) const noexcept                          { return pimpl->getLastBlockTimings (d, n); }
 void AudioProcessorGraph::reset()                                                                           { return pimpl->reset(); }

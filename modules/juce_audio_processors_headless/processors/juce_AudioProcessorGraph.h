@@ -273,6 +273,26 @@ public:
         void setInputsLeftOut (bool shouldBeLeftOut) noexcept   { inputsLeftOut = shouldBeLeftOut; }
         bool areInputsLeftOut() const noexcept                  { return inputsLeftOut; }
 
+        /** In a graph that puts live paths first (see AudioProcessorGraph::setLivePathsFirst()), has
+            live paths wait for what comes out of this node, though it isn't live itself. Message
+            thread; takes effect when the graph is next rebuilt.
+        */
+        void setLivePathsWait (bool shouldWait) noexcept        { livePathsWait = shouldWait; }
+        bool doLivePathsWait() const noexcept                   { return livePathsWait; }
+
+        /** Has the paths from this node be live, as those from the graph's audio input are, for a node
+            that brings live sound in another way. Message thread; takes effect when the graph is next
+            rebuilt.
+        */
+        void setLiveSource (bool shouldBeLiveSource) noexcept   { liveSource = shouldBeLiveSource; }
+        bool isLiveSource() const noexcept                      { return liveSource; }
+
+        /** Whether the node was on a live path when the graph was last rebuilt. Message thread. */
+        bool isOnLivePath() const noexcept                      { return onLivePath; }
+
+        /** @internal */
+        void setOnLivePath (bool isLive) noexcept               { onLivePath = isLive; }
+
         /** @internal
 
             The graph, after processing the node: its load this block, the block's duration, and
@@ -320,6 +340,7 @@ public:
         //==============================================================================
         std::unique_ptr<AudioProcessor> processor;
         std::atomic<bool> bypassed { false }, outputMuted { false }, hostBypass { false }, renderingThreadOnly { false }, inputsLeftOut { false };
+        bool livePathsWait = false, liveSource = false, onLivePath = false;    // the message thread's
         std::atomic<float> loadAverage { 0.0f }, loadPeak { 0.0f }, loadBusy { 0.0f };
         std::atomic<NodeTap*> tap { nullptr };
 
@@ -602,6 +623,27 @@ public:
         rendering. Call from the message thread.
     */
     void setParallelProcessing (AudioGraphWorkers* workers, ParallelMode mode);
+
+    /** Keeps the latency of other sounds, e.g. a backing track, off what's played live. Where paths
+        meet, the graph delays the earlier ones to line them all up. With this on, a live path is
+        delayed only to line up with other live ones, and the rest are lined up with those and with
+        each other as usual, as far as they can be without holding a live one back.
+
+        A path is live if it comes from the graph's audio input, from a node set as a live source (see
+        Node::setLiveSource()), or from the graph's MIDI input by way of a node with nothing connected
+        to its audio inputs, such as an instrument. A node isn't on a live
+        path for having one connected to its sidechain, as it doesn't pass that on. A node can have
+        live paths wait for it all the same: see Node::setLivePathsWait().
+
+        Off by default. Call from the message thread.
+    */
+    void setLivePathsFirst (bool shouldPutLivePathsFirst);
+
+    /** The latency of the live paths, for a graph that puts them first, as getLatencySamples() is the
+        longest of any path. The same as that if there are none. Listeners are told that the latency
+        changed when either does. Message thread.
+    */
+    int getLivePathLatencySamples() const;
 
     /** The current render sequence's tasks, for diagnostics and tests. */
     struct ParallelInfo
