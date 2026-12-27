@@ -107,6 +107,9 @@ static void initialiseIoBuffers (Span<const float* const> ins,
 AudioProcessorPlayer::AudioProcessorPlayer (bool doDoublePrecisionProcessing)
     : isDoublePrecision (doDoublePrecisionProcessing)
 {
+    // So a block's MIDI is only allocated for on the audio thread if there's a great deal of it
+    incomingMidi.ensureSize (4096);
+    messageCollector.ensureStorageAllocated (4096);
 }
 
 AudioProcessorPlayer::~AudioProcessorPlayer()
@@ -147,6 +150,9 @@ void AudioProcessorPlayer::resizeChannels()
                                    actualProcessorChannels.outs);
     channels.resize ((size_t) maxChannels);
     tempBuffer.setSize (maxChannels, blockSize);
+
+    if (isDoublePrecision)
+        conversionBuffer.setSize (jmax (1, maxChannels), jmax (1, blockSize));
 }
 
 void AudioProcessorPlayer::setProcessor (AudioProcessor* const processorToPlay)
@@ -257,8 +263,12 @@ void AudioProcessorPlayer::audioDeviceIOCallbackWithContext (const float* const*
     {
         const ScopedLock sl2 (processor->getCallbackLock());
 
-        if (std::exchange (currentWorkgroup, currentDevice->getWorkgroup()) != currentDevice->getWorkgroup())
+        // Asked for once, as each copy of it is counted
+        if (auto workgroup = currentDevice->getWorkgroup(); workgroup != currentWorkgroup)
+        {
+            currentWorkgroup = std::move (workgroup);
             processor->audioWorkgroupContextChanged (currentWorkgroup);
+        }
 
         class PlayHead final : private AudioPlayHead
         {

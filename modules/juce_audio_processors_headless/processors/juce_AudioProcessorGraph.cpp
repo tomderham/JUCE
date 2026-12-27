@@ -603,7 +603,8 @@ struct GraphRenderSequence
             return;
         }
 
-        currentAudioOutputBuffer.setSize (jmax (1, buffer.getNumChannels()), numSamples);
+        // In the memory prepareBuffers() reserved, so nothing is allocated on the audio thread
+        currentAudioOutputBuffer.setSize (jmax (1, buffer.getNumChannels()), numSamples, false, false, true);
         currentAudioOutputBuffer.clear();
         currentMidiOutputBuffer.clear();
 
@@ -893,16 +894,18 @@ struct GraphRenderSequence
         renderOps.push_back (std::move (op));
     }
 
-    void prepareBuffers (int blockSize, double sampleRate)
+    // numGraphChannels: as many as the graph has in or out, which the buffers it's given have
+    void prepareBuffers (int blockSize, double sampleRate, int numGraphChannels)
     {
         preparedSampleRate = sampleRate;
 
         renderingBuffer.setSize (numBuffersNeeded + 1, blockSize);
         renderingBuffer.clear();
-        currentAudioOutputBuffer.setSize (numBuffersNeeded + 1, blockSize);
+        currentAudioOutputBuffer.setSize (jmax (numBuffersNeeded + 1, numGraphChannels), blockSize);
         currentAudioOutputBuffer.clear();
 
         currentMidiOutputBuffer.clear();
+        currentMidiOutputBuffer.ensureSize (1024);
 
         midiBuffers.clearQuick();
         midiBuffers.resize (numMidiBuffersNeeded);
@@ -1242,7 +1245,34 @@ private:
 
         void processWithBuffer (const GlobalIO&, bool bypass, AudioBuffer<FloatType>& audio, MidiBuffer& midi) final
         {
+            // Bypassed by the graph and faded out, it isn't waited for: the message thread can hold its
+            // lock for long meanwhile, e.g. resetting it before it's switched back on, which for some
+            // plug-ins takes tens of milliseconds. The input passes through, as it does bypassed
+            const ScopedTryLock tryLock { this->processor.getCallbackLock(), false };
+
+            if (bypass && exactlyEqual (bypassMix, 1.0f))
+            {
+                if (! tryLock.retryLock())
+                {
+                    this->processor.AudioProcessor::processBlockBypassed (audio, midi);
+                    return;
+                }
+            }
+
+            // Recursive, so held twice if it's been taken above
             const ScopedLock lock { this->processor.getCallbackLock() };
+
+            // Suspended since it was looked at (see processNode()): whoever did so may already have
+            // released its resources
+            if (this->processor.isSuspended())
+            {
+                this->clearOutputs (audio);
+
+                if (this->usesMidi)
+                    this->keepOnlyReleases (midi);
+
+                return;
+            }
 
             // Under the lock, which Node::setTap() takes, so a tap taken away isn't called again.
             // Not while muted, when what it's given is silence and what it puts out isn't heard
@@ -2637,8 +2667,8 @@ public:
     using AudioGraphIOProcessor = AudioProcessorGraph::AudioGraphIOProcessor;
 
     // With parallel, ready to render on workers too (see AudioProcessorGraph::setParallelProcessing())
-    RenderSequence (const PrepareSettings s, const Nodes& n, const Connections& c, bool parallel, bool livePathsFirst)
-        : RenderSequence (s, parallel, livePathsFirst, n, c)
+    RenderSequence (const PrepareSettings s, const Nodes& n, const Connections& c, bool parallel, bool livePathsFirst, int numGraphChannels)
+        : RenderSequence (s, parallel, livePathsFirst, n, c, numGraphChannels)
     {
     }
 
@@ -2679,22 +2709,23 @@ private:
         jassertfalse;
     }
 
-    RenderSequence (const PrepareSettings s, bool parallel, bool livePathsFirst, const Nodes& n, const Connections& c)
+    RenderSequence (const PrepareSettings s, bool parallel, bool livePathsFirst, const Nodes& n, const Connections& c, int numGraphChannels)
         : RenderSequence (s,
                           s.precision == AudioProcessor::ProcessingPrecision::singlePrecision
                               ? RenderSequenceBuilder::build<float>  (n, c, ! parallel, livePathsFirst)
                               : RenderSequenceBuilder::build<double> (n, c, ! parallel, livePathsFirst),
-                          parallel)
+                          parallel,
+                          numGraphChannels)
     {
     }
 
-    RenderSequence (const PrepareSettings s, SequenceAndLatency&& built, bool parallel)
+    RenderSequence (const PrepareSettings s, SequenceAndLatency&& built, bool parallel, int numGraphChannels)
         : settings (s), sequence (std::move (built))
     {
         // The plan after the sequence is in its place, as its tasks point back to it
         visitRenderSequence (*this, [&] (auto& seq)
         {
-            seq.prepareBuffers (settings.blockSize, settings.sampleRate);
+            seq.prepareBuffers (settings.blockSize, settings.sampleRate, numGraphChannels);
 
             if (parallel)
                 seq.buildParallelPlan();
@@ -3106,7 +3137,8 @@ private:
 
             if (std::exchange (lastBuiltSequence, newSignature) != newSignature)
             {
-                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, rendered, buildForParallel, livePathsFirst);
+                auto sequence = std::make_unique<RenderSequence> (*newSettings, nodes, rendered, buildForParallel, livePathsFirst,
+                                                                  jmax (owner->getTotalNumInputChannels(), owner->getTotalNumOutputChannels()));
 
                 // Told either way, as setLatencySamples() says so only if the longest changed
                 const auto newLive = sequence->getLivePathLatencySamples();

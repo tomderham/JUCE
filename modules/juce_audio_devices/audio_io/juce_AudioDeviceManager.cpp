@@ -1106,7 +1106,9 @@ void AudioDeviceManager::audioDeviceIOCallbackInt (const float* const* inputChan
     {
         AudioProcessLoadMeasurer::ScopedTimer timer (loadMeasurer, numSamples);
 
-        tempBuffer.setSize (jmax (1, numOutputChannels), jmax (1, numSamples), false, false, true);
+        // Only the callbacks after the first use it
+        if (callbacks.size() > 1)
+            tempBuffer.setSize (jmax (1, numOutputChannels), jmax (1, numSamples), false, false, true);
 
         callbacks.getUnchecked (0)->audioDeviceIOCallbackWithContext (inputChannelData,
                                                                       numInputChannels,

@@ -478,7 +478,7 @@ public:
         auto newBitDepth = jmax (getBitDepth (newInput), getBitDepth (newOutput));
 
        #if JUCE_AUDIOWORKGROUP_TYPES_AVAILABLE
-        audioWorkgroup = [this]() -> AudioWorkgroup
+        auto newWorkgroup = [this]() -> AudioWorkgroup
         {
             AudioObjectPropertyAddress pa;
             pa.mSelector = kAudioDevicePropertyIOThreadOSWorkgroup;
@@ -510,6 +510,11 @@ public:
 
             std::swap (inStream,  newInput);
             std::swap (outStream, newOutput);
+
+           #if JUCE_AUDIOWORKGROUP_TYPES_AVAILABLE
+            // The audio thread copies it, under this lock
+            std::swap (audioWorkgroup, newWorkgroup);
+           #endif
 
             allocateTempBuffers();
         }
