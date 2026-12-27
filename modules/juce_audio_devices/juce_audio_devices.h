@@ -213,7 +213,7 @@
 #endif
 
 //==============================================================================
-#include "midi_io/juce_ScheduledEventThread.h"
+#include "midi_io/juce_MidiOutputThread.h"
 #include "midi_io/ump/juce_UMPEndpointId.h"
 #include "midi_io/ump/juce_UMPStaticDeviceInfo.h"
 #include "midi_io/ump/juce_UMPBlock.h"

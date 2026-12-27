@@ -2266,12 +2266,18 @@ public:
 
     void updateMidiMappings()
     {
+        if (midiMapping == nullptr)
+            return;
+
+        // The plug-in is asked about each of some 2000 controllers without the lock, which the
+        // audio thread spins on
+        StoredMidiMapping newMapping;
+        newMapping.storeMappings (*midiMapping);
+
         // MIDI mappings will always be updated on the main thread, but we need to ensure
         // that we're not simultaneously reading them on the audio thread.
         const SpinLock::ScopedLockType processLock (processMutex);
-
-        if (midiMapping != nullptr)
-            storedMidiMapping.storeMappings (*midiMapping);
+        std::swap (storedMidiMapping, newMapping);
     }
 
     //==============================================================================

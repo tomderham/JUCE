@@ -83,7 +83,12 @@ void MidiMessageCollector::addMessageToQueue (const MidiMessage& message)
 void MidiMessageCollector::removeNextBlockOfMessages (MidiBuffer& destBuffer,
                                                       const int numSamples)
 {
-    const ScopedLock sl (midiCallbackLock);
+    // Not waited for on the audio thread: if a message is just being added, they all come with the
+    // next block, whose time includes this one's
+    const ScopedTryLock sl (midiCallbackLock);
+
+    if (! sl.isLocked())
+        return;
 
    #if JUCE_DEBUG
     jassert (hasCalledReset); // you need to call reset() to set the correct sample rate before using this object

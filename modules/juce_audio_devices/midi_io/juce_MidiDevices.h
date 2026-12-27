@@ -405,6 +405,9 @@ public:
         used by the MidiBuffer. Each event in a MidiBuffer has a sample position, and the
         samplesPerSecondForBuffer value is needed to convert this sample position to a
         real time.
+
+        It neither allocates nor waits for the thread that sends them, so it can be called on the
+        audio thread. A message that there's no room for (over 100 kB waiting) is dropped.
     */
     void sendBlockOfMessages (const MidiBuffer& buffer,
                               double millisecondCounterToStartAt,
@@ -417,9 +420,7 @@ public:
 
         for (const auto item : buffer)
         {
-            auto msg = item.getMessage();
-            msg.setTimeStamp (millisecondCounterToStartAt + timeScaleFactor * msg.getTimeStamp());
-            outputThread.addEvent (msg);
+            outputThread.addEvent (item.data, item.numBytes, millisecondCounterToStartAt + timeScaleFactor * item.samplePosition);
         }
     }
 
@@ -478,7 +479,7 @@ private:
     MidiDeviceInfo storedInfo;
     ump::Packets mainPackets, backgroundPackets;
     uint8_t group{};
-    ScheduledEventThread<MidiMessage> outputThread { [this] (const MidiMessage& message)
+    MidiOutputThread outputThread { [this] (const MidiMessage& message)
     {
         convertAndSend (backgroundPackets, Span { &message, 1 });
     } };
