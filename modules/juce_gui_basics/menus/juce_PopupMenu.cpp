@@ -1184,6 +1184,23 @@ struct MenuWindow final : public Component, private AsyncUpdater
         const auto isSpaceToOverlay = spaceNeededAboveItem <= (parentSpaceTargetY - parentArea.getY())
                                    && spaceNeededBelowItem <= (parentArea.getBottom() - (parentSpaceTargetY + itemCompBounds.getHeight()));
 
+        // Laid over the target near an edge of the screen, or moved to fit there, a menu could
+        // only show some of its items, e.g. the selected one and a scroll arrow. If there's room for
+        // all of it beside the target, where it already is, it stays there.
+        const auto overlaidY = parentSpaceTargetY - itemCompBounds.getY();
+        const auto isWholeWhenOverlaid = parentArea.getY() <= overlaidY
+                                      && overlaidY + contentHeight <= parentArea.getBottom();
+
+        if (wantedY.has_value() && ! isWholeWhenOverlaid && contentHeight <= windowPos.getHeight())
+            return {};
+
+        // One that's too tall for the screen scrolls, but never past its first or last item, which
+        // would leave it shorter than the space it has.
+        const auto limitOffset = [&] (int offset, int height)
+        {
+            return wantedY.has_value() ? jlimit (0, jmax (0, contentHeight - height), offset) : offset;
+        };
+
         if (wantedY.has_value() && isSpaceToOverlay)
         {
             windowPos = windowPos.withY (parentSpaceTargetY - itemCompBounds.getY())
@@ -1191,7 +1208,7 @@ struct MenuWindow final : public Component, private AsyncUpdater
                                  .constrainedWithin (parentArea);
 
             const auto menuSpaceTargetY = parentSpaceTargetY - windowPos.getY();
-            const auto offset = itemCompBounds.getY() - menuSpaceTargetY;
+            const auto offset = limitOffset (itemCompBounds.getY() - menuSpaceTargetY, windowPos.getHeight());
 
             return PosAndOffset { windowPos, offset };
         }
@@ -1202,7 +1219,7 @@ struct MenuWindow final : public Component, private AsyncUpdater
         const auto menuSpaceTargetY = jlimit (spaceNeededAboveItem,
                                               windowPos.getHeight() - spaceNeededBelowItem - itemCompBounds.getHeight(),
                                               parentSpaceTargetY - windowPos.getY());
-        const auto offset = itemCompBounds.getY() - menuSpaceTargetY;
+        const auto offset = limitOffset (itemCompBounds.getY() - menuSpaceTargetY, windowPos.getHeight());
 
         return PosAndOffset { windowPos, offset };
     }
