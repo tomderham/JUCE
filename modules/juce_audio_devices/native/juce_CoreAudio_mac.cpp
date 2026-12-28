@@ -869,9 +869,10 @@ public:
         }
         else
         {
+            // There's no buffer for a stream that isn't used (see useOnlyActiveDirections())
             for (UInt32 i = 0; i < outOutputData->mNumberBuffers; ++i)
-                zeromem (outOutputData->mBuffers[i].mData,
-                         outOutputData->mBuffers[i].mDataByteSize);
+                if (auto* data = outOutputData->mBuffers[i].mData)
+                    zeromem (data, outOutputData->mBuffers[i].mDataByteSize);
         }
 
         for (auto* stream : getStreams())
