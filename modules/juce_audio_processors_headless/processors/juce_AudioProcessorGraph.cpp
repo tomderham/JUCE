@@ -815,49 +815,37 @@ struct GraphRenderSequence
         renderOps.push_back (std::make_unique<AddOp> (srcIndex, dstIndex));
     }
 
-    void addDelayChannelOp (int chan, int delaySize)
+    // For the connection it delays
+    void addDelayChannelOp (int chan, int delaySize, const AudioProcessorGraph::Connection& connection)
     {
-        struct DelayChannelOp final : public RenderOp
+        auto op = std::make_unique<DelayChannelOp> (chan, delaySize);
+        delayOps.emplace_back (connection, op.get());
+        renderOps.push_back (std::move (op));
+    }
+
+    /*  Carries on from what the sequence this one replaces was holding back, for each connection
+        that's still delayed by as much, so that a change elsewhere in the graph doesn't leave a gap in
+        it. The audio thread's, between blocks: nothing's allocated.
+    */
+    void takeDelaysFrom (GraphRenderSequence& previous) noexcept
+    {
+        auto old = previous.delayOps.begin();
+
+        for (auto& [connection, op] : delayOps)
         {
-            DelayChannelOp (int chan, int delaySize)
-                : buffer ((size_t) (delaySize + 1), (FloatType) 0),
-                  channel (chan),
-                  writeIndex (delaySize)
+            while (old != previous.delayOps.end() && old->first < connection)
+                ++old;
+
+            if (old == previous.delayOps.end())
+                break;
+
+            if (old->first == connection && old->second->buffer.size() == op->buffer.size())
             {
+                std::swap (old->second->buffer, op->buffer);
+                std::swap (old->second->readIndex, op->readIndex);
+                std::swap (old->second->writeIndex, op->writeIndex);
             }
-
-            void prepare (FloatType* const* renderBuffer, MidiBuffer*) override
-            {
-                channelBuffer = renderBuffer[channel];
-            }
-
-            void process (const Context& c) override
-            {
-                auto* data = channelBuffer;
-
-                for (int i = c.numSamples; --i >= 0;)
-                {
-                    buffer[(size_t) writeIndex] = *data;
-                    *data++ = buffer[(size_t) readIndex];
-
-                    if (++readIndex  >= (int) buffer.size()) readIndex = 0;
-                    if (++writeIndex >= (int) buffer.size()) writeIndex = 0;
-                }
-            }
-
-            void getAccess (GraphOpAccess& a) const override
-            {
-                a.reads.push_back (GraphOpAccess::audio (channel));
-                a.writes.push_back (GraphOpAccess::audio (channel));
-            }
-
-            std::vector<FloatType> buffer;
-            FloatType* channelBuffer = nullptr;
-            const int channel;
-            int readIndex = 0, writeIndex;
-        };
-
-        renderOps.push_back (std::make_unique<DelayChannelOp> (chan, delaySize));
+        }
     }
 
     void addProcessOp (const Node::Ptr& node,
@@ -916,6 +904,8 @@ struct GraphRenderSequence
 
         for (auto&& m : midiBuffers)
             m.ensureSize (defaultMIDIBufferSize);
+
+        std::sort (delayOps.begin(), delayOps.end(), [] (const auto& a, const auto& b) { return a.first < b.first; });
 
         for (const auto& op : renderOps)
             op->prepare (renderingBuffer.getArrayOfWritePointers(), midiBuffers.data());
@@ -1494,7 +1484,48 @@ private:
         }
     };
 
+    struct DelayChannelOp final : public RenderOp
+    {
+        DelayChannelOp (int chan, int delaySize)
+            : buffer ((size_t) (delaySize + 1), (FloatType) 0),
+              channel (chan),
+              writeIndex (delaySize)
+        {
+        }
+
+        void prepare (FloatType* const* renderBuffer, MidiBuffer*) override
+        {
+            channelBuffer = renderBuffer[channel];
+        }
+
+        void process (const Context& c) override
+        {
+            auto* data = channelBuffer;
+
+            for (int i = c.numSamples; --i >= 0;)
+            {
+                buffer[(size_t) writeIndex] = *data;
+                *data++ = buffer[(size_t) readIndex];
+
+                if (++readIndex  >= (int) buffer.size()) readIndex = 0;
+                if (++writeIndex >= (int) buffer.size()) writeIndex = 0;
+            }
+        }
+
+        void getAccess (GraphOpAccess& a) const override
+        {
+            a.reads.push_back (GraphOpAccess::audio (channel));
+            a.writes.push_back (GraphOpAccess::audio (channel));
+        }
+
+        std::vector<FloatType> buffer;
+        FloatType* channelBuffer = nullptr;
+        const int channel;
+        int readIndex = 0, writeIndex;
+    };
+
     std::vector<std::unique_ptr<RenderOp>> renderOps;
+    std::vector<std::pair<AudioProcessorGraph::Connection, DelayChannelOp*>> delayOps;     // sorted by prepareBuffers()
 
 public:
     //==============================================================================
@@ -2277,7 +2308,7 @@ private:
             }
 
             if (needsDelay)
-                sequence.addDelayChannelOp (bufIndex, delayNeeded);
+                sequence.addDelayChannelOp (bufIndex, delayNeeded, { src, { node.nodeID, inputChan } });
 
             return bufIndex;
         }
@@ -2301,7 +2332,7 @@ private:
                     const auto delayNeeded = alignment.getDelayFor (getNodeDelay (src.nodeID));
 
                     if (delayNeeded > 0)
-                        sequence.addDelayChannelOp (bufIndex, delayNeeded);
+                        sequence.addDelayChannelOp (bufIndex, delayNeeded, { src, { node.nodeID, inputChan } });
 
                     break;
                 }
@@ -2329,7 +2360,7 @@ private:
             const auto delayNeeded = alignment.getDelayFor (getNodeDelay (sources.begin()->nodeID));
 
             if (delayNeeded > 0)
-                sequence.addDelayChannelOp (bufIndex, delayNeeded);
+                sequence.addDelayChannelOp (bufIndex, delayNeeded, { *sources.begin(), { node.nodeID, inputChan } });
         }
 
         {
@@ -2348,13 +2379,13 @@ private:
                         {
                             if (! isBufferNeededLater (reversed, ourRenderingIndex, inputChan, src))
                             {
-                                sequence.addDelayChannelOp (srcIndex, delayNeeded);
+                                sequence.addDelayChannelOp (srcIndex, delayNeeded, { src, { node.nodeID, inputChan } });
                             }
                             else // buffer is reused elsewhere, can't be delayed
                             {
                                 auto bufferToDelay = getFreeBuffer (audioBuffers);
                                 sequence.addCopyChannelOp (srcIndex, bufferToDelay);
-                                sequence.addDelayChannelOp (bufferToDelay, delayNeeded);
+                                sequence.addDelayChannelOp (bufferToDelay, delayNeeded, { src, { node.nodeID, inputChan } });
                                 srcIndex = bufferToDelay;
                             }
                         }
@@ -2526,9 +2557,10 @@ private:
         if (processor.producesMidi())
             midiBuffers.getReference (midiBufferToUse).channel = { node.nodeID, midiChannelIndex };
 
-        const auto latency = processor.getLatencySamples();
+        const auto latency = node.getLatencyInGraph();
         const auto isLive = isOnLivePath (c, node);
         node.setOnLivePath (isLive);
+        node.setInputLatency ({ alignment.lined.total, alignment.lined.live });
 
         NodeDelay delay;
         delay.total = alignment.lined.total + latency;
@@ -2696,6 +2728,19 @@ public:
         return num;
     }
 
+    // See GraphRenderSequence::takeDelaysFrom()
+    void takeDelaysFrom (RenderSequence& previous) noexcept
+    {
+        if (settings != previous.settings)
+            return;
+
+        visitRenderSequence (*this, [&] (auto& seq)
+        {
+            if (auto* old = std::get_if<std::decay_t<decltype (seq)>> (&previous.sequence.sequence))
+                seq.takeDelaysFrom (*old);
+        });
+    }
+
     int getLatencySamples() const { return sequence.latencySamples; }
     int getLivePathLatencySamples() const { return sequence.livePathLatencySamples; }
     PrepareSettings getSettings() const { return settings; }
@@ -2785,7 +2830,7 @@ private:
             auto* proc = node->getProcessor();
             result.emplace (node->nodeID,
                             NodeAttributes { proc->getBusesLayout(),
-                                             proc->getLatencySamples(),
+                                             node->getLatencyInGraph(),
                                              node->doLivePathsWait(),
                                              node->isLiveSource() });
         }
@@ -2822,6 +2867,8 @@ public:
     void set (std::unique_ptr<RenderSequence>&& next)
     {
         const SpinLock::ScopedLockType lock (mutex);
+        // Once there's been none, the graph has stopped, and what it held back is out of date
+        wasStopped = wasStopped || next == nullptr;
         mainThreadState = std::move (next);
         isNew = true;
     }
@@ -2836,6 +2883,11 @@ public:
             // Swap pointers rather than assigning to avoid calling delete here
             std::swap (mainThreadState, audioThreadState);
             isNew = false;
+
+            if (audioThreadState != nullptr && mainThreadState != nullptr && ! wasStopped)
+                audioThreadState->takeDelaysFrom (*mainThreadState);
+
+            wasStopped = false;
         }
     }
 
@@ -2853,7 +2905,7 @@ private:
 
     SpinLock mutex;
     std::unique_ptr<RenderSequence> mainThreadState, audioThreadState;
-    bool isNew = false;
+    bool isNew = false, wasStopped = false;
 };
 
 //==============================================================================

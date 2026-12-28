@@ -293,6 +293,25 @@ public:
         /** @internal */
         void setOnLivePath (bool isLive) noexcept               { onLivePath = isLive; }
 
+        /** The latency the graph allows for: the processor's, or none while the graph bypasses the
+            node, as it then passes its input straight through. Bypassing it doesn't rebuild the
+            graph, which only then allows for the change: rebuild it once the bypass has faded.
+        */
+        int getLatencyInGraph() const                           { return isBypassedByGraph() ? 0 : processor->getLatencySamples(); }
+
+        /** How late the sound is that reaches a node, once its inputs are lined up. */
+        struct InputLatency
+        {
+            int longest = 0;
+            std::optional<int> live;    // what's live in it, if anything is (see AudioProcessorGraph::setLivePathsFirst())
+        };
+
+        /** As it was when the graph was last rebuilt. Message thread. */
+        InputLatency getInputLatency() const noexcept           { return inputLatency; }
+
+        /** @internal */
+        void setInputLatency (InputLatency newLatency) noexcept { inputLatency = newLatency; }
+
         /** @internal
 
             The graph, after processing the node: its load this block, the block's duration, and
@@ -341,6 +360,7 @@ public:
         std::unique_ptr<AudioProcessor> processor;
         std::atomic<bool> bypassed { false }, outputMuted { false }, hostBypass { false }, renderingThreadOnly { false }, inputsLeftOut { false };
         bool livePathsWait = false, liveSource = false, onLivePath = false;    // the message thread's
+        InputLatency inputLatency;                                              // and this
         std::atomic<float> loadAverage { 0.0f }, loadPeak { 0.0f }, loadBusy { 0.0f };
         std::atomic<NodeTap*> tap { nullptr };
 
