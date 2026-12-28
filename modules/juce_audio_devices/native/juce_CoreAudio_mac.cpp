@@ -887,8 +887,9 @@ public:
     }
 
     // called by callbacks (possibly off the main thread)
-    void deviceRequestedRestart()
+    void deviceRequestedRestart (const String& reason)
     {
+        reportChange ("restarting, as macOS reports " + reason);
         owner.restart();
         triggerAsyncUpdate();
     }
@@ -1272,9 +1273,22 @@ private:
         auto oldBufferSize = bufferSize;
 
         if (! updateDetailsFromDevice())
+        {
+            reportChange ("stopping, as the device has gone");
             owner.stopWithPendingCallback();
+        }
         else if (oldBufferSize != bufferSize || ! approximatelyEqual (oldSampleRate, sampleRate))
+        {
+            reportChange ("restarting, as it went from " + String (oldSampleRate) + " Hz, " + String (oldBufferSize)
+                          + " samples to " + String (sampleRate) + " Hz, " + String (bufferSize) + " samples");
             owner.restart();
+        }
+    }
+
+    void reportChange (const String& description) const
+    {
+        if (const auto observer = AudioIODeviceType::getDeviceChangeObserver())
+            observer (owner.getName(), (isPlaying() ? "playing: " : "not playing: ") + description);
     }
 
     void handleAsyncUpdate() override
@@ -1324,22 +1338,21 @@ private:
             return std::find (std::begin (selectors), std::end (selectors), x.mSelector) != std::end (selectors);
         });
 
-        const auto requestedRestart = std::any_of (pa, pa + numAddresses, [] (const AudioObjectPropertyAddress& x)
+        const auto has = [&] (UInt32 selector)
         {
-            constexpr UInt32 selectors[]
-            {
-                kAudioDevicePropertyDeviceHasChanged,
-                kAudioObjectPropertyOwnedObjects,
-            };
+            return std::any_of (pa, pa + numAddresses, [selector] (const AudioObjectPropertyAddress& x) { return x.mSelector == selector; });
+        };
 
-            return std::find (std::begin (selectors), std::end (selectors), x.mSelector) != std::end (selectors);
-        });
+        const auto deviceHasChanged = has (kAudioDevicePropertyDeviceHasChanged);
+        const auto ownedObjectsChanged = has (kAudioObjectPropertyOwnedObjects);
 
         if (detailsChanged)
             intern.deviceDetailsChanged();
 
-        if (requestedRestart)
-            intern.deviceRequestedRestart();
+        if (deviceHasChanged || ownedObjectsChanged)
+            intern.deviceRequestedRestart (! ownedObjectsChanged ? "that the device has changed"
+                                           : ! deviceHasChanged  ? "a change to its streams or controls"
+                                                                 : "that the device and its streams or controls have changed");
 
         return noErr;
     }

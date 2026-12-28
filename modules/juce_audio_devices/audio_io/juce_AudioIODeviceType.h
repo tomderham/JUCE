@@ -152,6 +152,19 @@ public:
     void removeListener (Listener* listener);
 
     //==============================================================================
+    /** Called with a device's name and a description when something the driver or system reported,
+        rather than the application, is about to restart or stop it. Useful for logging, as each
+        restart is a gap in the audio.
+
+        It can be called on any thread except the audio thread, and only for CoreAudio devices.
+        Pass nullptr to stop.
+    */
+    using DeviceChangeObserver = void (*) (const String& deviceName, const String& description);
+
+    static void setDeviceChangeObserver (DeviceChangeObserver observer) noexcept    { deviceChangeObserver.store (observer); }
+    static DeviceChangeObserver getDeviceChangeObserver() noexcept                  { return deviceChangeObserver.load(); }
+
+    //==============================================================================
     /** Destructor. */
     virtual ~AudioIODeviceType();
 
@@ -191,6 +204,7 @@ protected:
 private:
     String typeName;
     ListenerList<Listener> listeners;
+    inline static std::atomic<DeviceChangeObserver> deviceChangeObserver { nullptr };
 
     JUCE_DECLARE_NON_COPYABLE (AudioIODeviceType)
 };
