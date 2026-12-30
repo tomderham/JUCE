@@ -328,6 +328,8 @@ public:
                 busyDecay = (float) std::exp2 (-blockSeconds / 60.0);
             }
 
+            secondsMeasured += blockSeconds;
+
             const auto average = loadAverage.load (std::memory_order_relaxed);
             const auto newAverage = average + averageFactor * (load - average);
             loadAverage.store (newAverage, std::memory_order_relaxed);
@@ -344,6 +346,13 @@ public:
                 while (! loadBusy.compare_exchange_weak (current, jmax (newAverage, current * busyDecay), std::memory_order_relaxed)) {}
             }
         }
+
+        /** @internal
+
+            Whether it's processed for too short a time for its average load to have risen to what
+            it takes. For the thread rendering the graph, between blocks.
+        */
+        bool isLoadStillUnknown() const noexcept                { return secondsMeasured < 0.5; }
 
         /** @internal
 
@@ -365,7 +374,7 @@ public:
         std::atomic<NodeTap*> tap { nullptr };
 
         // The thread processing the node's
-        double lastBlockSeconds = 0.0;
+        double lastBlockSeconds = 0.0, secondsMeasured = 0.0;
         float averageFactor = 1.0f, peakDecay = 0.0f, busyDecay = 0.0f;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Node)

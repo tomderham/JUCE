@@ -1878,7 +1878,15 @@ public:
                 // when busy, so an instrument waiting for notes counts as it will when played.
                 // Whether it is, as of its last block: the processor's suspended flag belongs to
                 // the message thread
-                expected += op->lastActive ? jmax (load.busy, load.average) : load.average;
+                auto nodeExpected = op->lastActive ? jmax (load.busy, load.average) : load.average;
+
+                // Just added: its average is still rising from nothing, and effects tend to process
+                // in full at first, silent or not. Counted as nothing, a large graph just loaded
+                // would render on one thread when it takes the most
+                if (op->lastActive && node.isLoadStillUnknown())
+                    nodeExpected = jmax (nodeExpected, op->lastLoad, unknownLoad);
+
+                expected += nodeExpected;
                 average += load.average;
                 measuredTotal += op->lastLoad;
                 pinned |= node.runsOnRenderingThread() ? 1 : 0;
@@ -2023,6 +2031,11 @@ public:
     // The audio thread's
     bool inParallel = false;
     double secondsNotNeeded = 0.0, windowSeconds = 0.0;
+
+    // What a plug-in just added is expected to take, as a fraction of the block, until it's known:
+    // enough that ten or more of them render in parallel from their first block
+    static constexpr float unknownLoad = 0.05f;
+
     float windowPeak = 0.0f, lastWindowPeak = 0.0f;
 };
 
